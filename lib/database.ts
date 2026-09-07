@@ -1,0 +1,19 @@
+import { env } from 'cloudflare:workers';
+
+export function getDatabase(): D1Database | null {
+  try {
+    return env.DB ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function getRuntimeConfig() {
+  return {
+    telegramBotToken: env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN,
+    modelApiKey: env.MODEL_API_KEY || process.env.MODEL_API_KEY,
+    modelBaseUrl:
+      env.MODEL_BASE_URL || process.env.MODEL_BASE_URL || 'https://openrouter.ai/api/v1',
+    modelName: env.MODEL_NAME || process.env.MODEL_NAME || 'openai/gpt-4.1-mini',
+  };
+}

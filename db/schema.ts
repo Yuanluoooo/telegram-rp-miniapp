@@ -1,0 +1,112 @@
+import { sql } from 'drizzle-orm';
+import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+
+export const users = sqliteTable(
+  'users',
+  {
+    id: text('id').primaryKey(),
+    telegramUserId: text('telegram_user_id'),
+    displayName: text('display_name').notNull(),
+    username: text('username'),
+    locale: text('locale').notNull().default('zh-CN'),
+    status: text('status').notNull().default('active'),
+    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+    updatedAt: integer('updated_at').notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [uniqueIndex('users_telegram_user_id_unique').on(table.telegramUserId)],
+);
+
+export const characters = sqliteTable(
+  'characters',
+  {
+    id: text('id').primaryKey(),
+    slug: text('slug').notNull(),
+    name: text('name').notNull(),
+    subtitle: text('subtitle').notNull(),
+    description: text('description').notNull(),
+    systemPrompt: text('system_prompt').notNull(),
+    firstMessage: text('first_message').notNull(),
+    tagsJson: text('tags_json').notNull().default('[]'),
+    accent: text('accent').notNull(),
+    monogram: text('monogram').notNull(),
+    status: text('status').notNull().default('published'),
+    chatCount: integer('chat_count').notNull().default(0),
+    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+    updatedAt: integer('updated_at').notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [uniqueIndex('characters_slug_unique').on(table.slug)],
+);
+
+export const conversations = sqliteTable(
+  'conversations',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    characterId: text('character_id').notNull(),
+    title: text('title').notNull(),
+    summary: text('summary').notNull().default(''),
+    lastMessageAt: integer('last_message_at').notNull().default(sql`(unixepoch())`),
+    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [
+    index('conversations_user_recent_idx').on(table.userId, table.lastMessageAt),
+    index('conversations_user_character_idx').on(table.userId, table.characterId),
+  ],
+);
+
+export const messages = sqliteTable(
+  'messages',
+  {
+    id: text('id').primaryKey(),
+    conversationId: text('conversation_id').notNull(),
+    role: text('role').notNull(),
+    content: text('content').notNull(),
+    model: text('model'),
+    promptTokens: integer('prompt_tokens').notNull().default(0),
+    completionTokens: integer('completion_tokens').notNull().default(0),
+    status: text('status').notNull().default('complete'),
+    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [index('messages_conversation_created_idx').on(table.conversationId, table.createdAt)],
+);
+
+export const usageLedger = sqliteTable(
+  'usage_ledger',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    type: text('type').notNull(),
+    amount: integer('amount').notNull(),
+    referenceId: text('reference_id'),
+    balanceAfter: integer('balance_after').notNull(),
+    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [index('usage_ledger_user_created_idx').on(table.userId, table.createdAt)],
+);
+
+export const payments = sqliteTable(
+  'payments',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    telegramChargeId: text('telegram_charge_id'),
+    stars: integer('stars').notNull(),
+    status: text('status').notNull().default('pending'),
+    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [uniqueIndex('payments_telegram_charge_unique').on(table.telegramChargeId)],
+);
+
+export const reports = sqliteTable(
+  'reports',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    characterId: text('character_id'),
+    messageId: text('message_id'),
+    reason: text('reason').notNull(),
+    status: text('status').notNull().default('open'),
+    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [index('reports_status_created_idx').on(table.status, table.createdAt)],
+);

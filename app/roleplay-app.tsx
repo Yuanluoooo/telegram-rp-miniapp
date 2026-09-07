@@ -1,0 +1,592 @@
+'use client';
+
+import {
+  type FormEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  ArrowLeft,
+  BookOpen,
+  Clock3,
+  Compass,
+  Heart,
+  MessageCircle,
+  MoreHorizontal,
+  RotateCcw,
+  Search,
+  Send,
+  Sparkles,
+  User,
+  Zap,
+} from 'lucide-react';
+
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { characterProfiles as characters, type CharacterProfile } from '@/lib/characters';
+
+type ChatMessage = {
+  id: string;
+  role: 'assistant' | 'user';
+  content: string;
+  time: string;
+};
+
+const initialMessages = (character: CharacterProfile): ChatMessage[] => [
+  {
+    id: 'welcome',
+    role: 'assistant',
+    content: character.greeting,
+    time: '刚刚',
+  },
+];
+
+function nowLabel() {
+  return new Intl.DateTimeFormat('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date());
+}
+
+function getTelegramHeaders(): Record<string, string> {
+  const telegramWindow = window as Window & {
+    Telegram?: { WebApp?: { initData?: string } };
+  };
+  const initData = telegramWindow.Telegram?.WebApp?.initData;
+  return initData ? { 'X-Telegram-Init-Data': initData } : {};
+}
+
+export function RoleplayApp() {
+  const [view, setView] = useState<'discover' | 'recent' | 'profile' | 'chat'>('discover');
+  const [selected, setSelected] = useState(characters[0]);
+  const [messagesByCharacter, setMessagesByCharacter] = useState<Record<string, ChatMessage[]>>({
+    [characters[0].id]: initialMessages(characters[0]),
+  });
+  const [conversationIds, setConversationIds] = useState<Record<string, string>>({});
+  const [draft, setDraft] = useState('');
+  const [isReplying, setIsReplying] = useState(false);
+  const [viewerLabel, setViewerLabel] = useState('你');
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  const messages = useMemo(
+    () => messagesByCharacter[selected.id] ?? initialMessages(selected),
+    [messagesByCharacter, selected],
+  );
+
+  useEffect(() => {
+    const telegramWindow = window as Window & {
+      Telegram?: {
+        WebApp?: {
+          ready: () => void;
+          expand: () => void;
+          setHeaderColor?: (color: string) => void;
+          setBackgroundColor?: (color: string) => void;
+          initDataUnsafe?: { user?: { first_name?: string } };
+        };
+      };
+    };
+    const webApp = telegramWindow.Telegram?.WebApp;
+    webApp?.ready();
+    webApp?.expand();
+    webApp?.setHeaderColor?.('#0d0f19');
+    webApp?.setBackgroundColor?.('#080a12');
+    const firstName = webApp?.initDataUnsafe?.user?.first_name?.trim();
+    if (firstName) setViewerLabel(firstName.slice(0, 1));
+    document.documentElement.classList.add('dark');
+  }, []);
+
+  useEffect(() => {
+    const telegramWindow = window as Window & {
+      Telegram?: {
+        WebApp?: {
+          BackButton?: {
+            show: () => void;
+            hide: () => void;
+            onClick: (handler: () => void) => void;
+            offClick: (handler: () => void) => void;
+          };
+        };
+      };
+    };
+    const backButton = telegramWindow.Telegram?.WebApp?.BackButton;
+    const handleBack = () => setView('discover');
+    if (view === 'chat') {
+      backButton?.show();
+      backButton?.onClick(handleBack);
+    } else {
+      backButton?.hide();
+    }
+    return () => backButton?.offClick(handleBack);
+  }, [view]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isReplying]);
+
+  const openChat = useCallback(async (character: CharacterProfile) => {
+    setSelected(character);
+    setMessagesByCharacter((current) =>
+      current[character.id]
+        ? current
+        : { ...current, [character.id]: initialMessages(character) },
+    );
+    setView('chat');
+
+    try {
+      const response = await fetch(
+        `/api/conversations/latest?characterId=${encodeURIComponent(character.id)}`,
+        { headers: getTelegramHeaders(), credentials: 'include' },
+      );
+      if (!response.ok) return;
+      const data = (await response.json()) as {
+        conversation?: { id: string } | null;
+        messages?: Array<{
+          id: string;
+          role: 'assistant' | 'user';
+          content: string;
+          createdAt: number;
+        }>;
+      };
+      if (data.conversation?.id) {
+        setConversationIds((current) => ({ ...current, [character.id]: data.conversation!.id }));
+      }
+      if (data.messages?.length) {
+        setMessagesByCharacter((current) => ({
+          ...current,
+          [character.id]: data.messages!.map((message) => ({
+            id: message.id,
+            role: message.role,
+            content: message.content,
+            time: new Intl.DateTimeFormat('zh-CN', {
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false,
+            }).format(new Date(message.createdAt * 1000)),
+          })),
+        }));
+      }
+    } catch {
+      // The first screen remains fully usable when the preview API is unavailable.
+    }
+  }, []);
+
+  useEffect(() => {
+    type ToolRegistration = {
+      name: string;
+      title: string;
+      description: string;
+      inputSchema: Record<string, unknown>;
+      annotations: { readOnlyHint: boolean; untrustedContentHint: boolean };
+      execute: (input: unknown) => Promise<unknown>;
+    };
+    type ModelContext = {
+      registerTool: (
+        tool: ToolRegistration,
+        options?: { signal?: AbortSignal },
+      ) => void | Promise<void>;
+    };
+    const context = (document as Document & { modelContext?: ModelContext }).modelContext;
+    if (!context?.registerTool) return;
+    const lifecycle = new AbortController();
+    void Promise.resolve(
+      context.registerTool(
+        {
+          name: 'start_character_story',
+          title: '开始角色故事',
+          description: '从角色大厅选择一个角色，并在当前页面打开该角色的聊天故事。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              characterId: {
+                type: 'string',
+                enum: characters.map((character) => character.id),
+              },
+            },
+            required: ['characterId'],
+            additionalProperties: false,
+          },
+          annotations: { readOnlyHint: false, untrustedContentHint: false },
+          async execute(input) {
+            const characterId =
+              typeof input === 'object' && input !== null && 'characterId' in input
+                ? String(input.characterId)
+                : '';
+            const character = characters.find((candidate) => candidate.id === characterId);
+            if (!character) throw new Error('请选择有效的角色');
+            await openChat(character);
+            return { status: 'opened', characterId: character.id, characterName: character.name };
+          },
+        },
+        { signal: lifecycle.signal },
+      ),
+    ).catch(() => undefined);
+    return () => lifecycle.abort();
+  }, [openChat]);
+
+  async function submitMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const content = draft.trim();
+    if (!content || isReplying) return;
+
+    const userMessage: ChatMessage = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      content,
+      time: nowLabel(),
+    };
+    setDraft('');
+    setIsReplying(true);
+    setMessagesByCharacter((current) => ({
+      ...current,
+      [selected.id]: [...(current[selected.id] ?? initialMessages(selected)), userMessage],
+    }));
+
+    let assistantMessageId = crypto.randomUUID();
+    let receivedText = false;
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', ...getTelegramHeaders() },
+        body: JSON.stringify({
+          characterId: selected.id,
+          conversationId: conversationIds[selected.id],
+          content,
+        }),
+      });
+      if (!response.ok || !response.body) throw new Error('chat unavailable');
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split('\n\n');
+        buffer = blocks.pop() ?? '';
+        for (const block of blocks) {
+          const dataLine = block.split('\n').find((line) => line.startsWith('data: '));
+          if (!dataLine) continue;
+          const event = JSON.parse(dataLine.slice(6)) as {
+            type: 'meta' | 'delta' | 'done';
+            conversationId?: string;
+            messageId?: string;
+            text?: string;
+          };
+          if (event.type === 'meta') {
+            if (event.conversationId) {
+              setConversationIds((current) => ({
+                ...current,
+                [selected.id]: event.conversationId!,
+              }));
+            }
+            if (event.messageId) assistantMessageId = event.messageId;
+          }
+          if (event.type === 'delta' && event.text) {
+            if (!receivedText) {
+              receivedText = true;
+              const firstReply: ChatMessage = {
+                id: assistantMessageId,
+                role: 'assistant',
+                content: event.text,
+                time: nowLabel(),
+              };
+              setMessagesByCharacter((current) => ({
+                ...current,
+                [selected.id]: [...(current[selected.id] ?? []), firstReply],
+              }));
+            } else {
+              setMessagesByCharacter((current) => ({
+                ...current,
+                [selected.id]: (current[selected.id] ?? []).map((message) =>
+                  message.id === assistantMessageId
+                    ? { ...message, content: message.content + event.text }
+                    : message,
+                ),
+              }));
+            }
+          }
+        }
+      }
+    } catch {
+      const errorReply: ChatMessage = {
+        id: assistantMessageId,
+        role: 'assistant',
+        content: '风声盖过了刚才的话。信号似乎断了一下，要不要再对我说一次？',
+        time: nowLabel(),
+      };
+      setMessagesByCharacter((current) => ({
+        ...current,
+        [selected.id]: [...(current[selected.id] ?? []), errorReply],
+      }));
+    } finally {
+      setIsReplying(false);
+    }
+  }
+
+  if (view === 'chat') {
+    return (
+      <main className="app-shell chat-shell">
+        <header className="chat-header">
+          <Button
+            aria-label="返回角色大厅"
+            className="rounded-full text-white/80 hover:bg-white/10"
+            onClick={() => setView('discover')}
+            size="icon-lg"
+            variant="ghost"
+          >
+            <ArrowLeft />
+          </Button>
+          <Avatar className="h-10 w-10 border border-white/10" size="lg">
+            <AvatarFallback className={`bg-gradient-to-br ${selected.accent} font-semibold text-white`}>
+              {selected.monogram}
+            </AvatarFallback>
+          </Avatar>
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-[15px] font-semibold text-white">{selected.name}</h1>
+            <p className="flex items-center gap-1.5 text-[11px] text-emerald-300/80">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" /> 正在等你
+            </p>
+          </div>
+          <Button
+            aria-label="更多聊天设置"
+            className="rounded-full text-white/70 hover:bg-white/10"
+            size="icon-lg"
+            variant="ghost"
+          >
+            <MoreHorizontal />
+          </Button>
+        </header>
+
+        <section aria-label={`与${selected.name}的聊天`} className="chat-thread">
+          <div className="scene-chip">
+            <Sparkles className="h-3.5 w-3.5" />
+            故事开始 · 雨夜重逢
+          </div>
+          {messages.map((message) => (
+            <article
+              className={message.role === 'user' ? 'message-row message-row-user' : 'message-row'}
+              key={message.id}
+            >
+              {message.role === 'assistant' && (
+                <Avatar className="mt-1 h-7 w-7 border border-white/10">
+                  <AvatarFallback className={`bg-gradient-to-br ${selected.accent} text-[11px] text-white`}>
+                    {selected.monogram}
+                  </AvatarFallback>
+                </Avatar>
+              )}
+              <div>
+                <div className={message.role === 'user' ? 'bubble bubble-user' : 'bubble bubble-character'}>
+                  {message.content.split('\n').map((line, index) => (
+                    <p className={index ? 'mt-2' : undefined} key={`${message.id}-${index}`}>
+                      {line || '\u00a0'}
+                    </p>
+                  ))}
+                </div>
+                <p className={message.role === 'user' ? 'message-time text-right' : 'message-time'}>
+                  {message.time}
+                </p>
+              </div>
+            </article>
+          ))}
+          {isReplying && (
+            <div className="message-row">
+              <Avatar className="mt-1 h-7 w-7 border border-white/10">
+                <AvatarFallback className={`bg-gradient-to-br ${selected.accent} text-[11px] text-white`}>
+                  {selected.monogram}
+                </AvatarFallback>
+              </Avatar>
+              <div className="typing-bubble" aria-label={`${selected.name}正在输入`}>
+                <span />
+                <span />
+                <span />
+              </div>
+            </div>
+          )}
+          <div ref={bottomRef} />
+        </section>
+
+        <div className="composer-wrap">
+          <div className="memory-line">
+            <BookOpen className="h-3 w-3" /> 已记住 3 个关于你的细节
+          </div>
+          <form className="composer" onSubmit={submitMessage}>
+            <Input
+              aria-label="输入聊天内容"
+              className="h-12 flex-1 border-0 bg-transparent px-1 text-[15px] text-white shadow-none placeholder:text-white/32 focus-visible:ring-0"
+              onChange={(event) => setDraft(event.target.value)}
+              placeholder="说点什么，让故事继续…"
+              value={draft}
+            />
+            <Button
+              aria-label="重新生成"
+              className="rounded-full text-white/45 hover:bg-white/8 hover:text-white"
+              size="icon"
+              type="button"
+              variant="ghost"
+            >
+              <RotateCcw />
+            </Button>
+            <Button
+              aria-label="发送消息"
+              className="send-button rounded-full"
+              disabled={!draft.trim() || isReplying}
+              size="icon-lg"
+              type="submit"
+            >
+              <Send />
+            </Button>
+          </form>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <main className="app-shell">
+      <div className="ambient ambient-one" />
+      <div className="ambient ambient-two" />
+
+      <header className="home-header">
+        <div>
+          <p className="eyebrow">周一 · 晚间剧场</p>
+          <h1>今晚，想进入谁的故事？</h1>
+        </div>
+        <button aria-label="查看个人资料" className="profile-orb" onClick={() => setView('profile')}>
+          <span>{viewerLabel}</span>
+          <i />
+        </button>
+      </header>
+
+      <section className="usage-card" aria-label="今日免费额度">
+        <div className="usage-icon">
+          <Zap className="h-4 w-4" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-4">
+            <p className="text-[12px] font-medium text-white/78">今日免费额度</p>
+            <p className="text-[11px] text-white/45">还可聊 32 轮</p>
+          </div>
+          <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/8">
+            <div className="h-full w-[68%] rounded-full bg-gradient-to-r from-[#ff9d7a] to-[#ffd08a]" />
+          </div>
+        </div>
+        <Button className="h-7 rounded-full border-white/10 bg-white/6 px-3 text-[11px] text-white hover:bg-white/12" variant="outline">
+          获取更多
+        </Button>
+      </section>
+
+      <section className="content-section">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">为你开场</p>
+            <h2>编辑精选</h2>
+          </div>
+          <Button aria-label="搜索角色" className="glass-icon" size="icon" variant="ghost">
+            <Search />
+          </Button>
+        </div>
+
+        <button className="featured-card" onClick={() => openChat(characters[0])}>
+          <div className="featured-art">
+            <img
+              alt="林晚站在雨夜城市中的故事场景"
+              className="featured-image"
+              src="/og.png"
+            />
+            <span className="featured-noise" />
+          </div>
+          <div className="featured-copy">
+            <div className="flex items-center gap-2">
+              <span className="live-dot" />
+              <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#ffc5ad]">本周热演</span>
+            </div>
+            <h3>林晚</h3>
+            <p className="featured-subtitle">{characters[0].subtitle}</p>
+            <p className="featured-description">{characters[0].description}</p>
+            <div className="featured-footer">
+              <span><MessageCircle className="h-3.5 w-3.5" /> {characters[0].chats} 人聊过</span>
+              <span className="start-pill">开始故事 <span>→</span></span>
+            </div>
+          </div>
+        </button>
+      </section>
+
+      <section className="content-section pb-28">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">不同的世界</p>
+            <h2>正在流行</h2>
+          </div>
+          <Button className="text-xs text-white/48 hover:bg-white/5 hover:text-white" variant="ghost">
+            查看全部
+          </Button>
+        </div>
+        <div className="character-grid">
+          {characters.slice(1).map((character) => (
+            <article className="character-card" key={character.id}>
+              <button className="character-main" onClick={() => openChat(character)}>
+                <div className={`character-art bg-gradient-to-br ${character.accent}`}>
+                  <span className="character-letter">{character.monogram}</span>
+                </div>
+                <div className="character-copy">
+                  <h3>{character.name}</h3>
+                  <p>{character.subtitle}</p>
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {character.tags.map((tag) => (
+                      <span className="tag" key={tag}>{tag}</span>
+                    ))}
+                  </div>
+                </div>
+              </button>
+              <button aria-label={`收藏${character.name}`} className="heart-button">
+                <Heart className="h-3.5 w-3.5" />
+              </button>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <nav aria-label="主导航" className="bottom-nav">
+        <NavItem active={view === 'discover'} icon={<Compass />} label="发现" onClick={() => setView('discover')} />
+        <NavItem active={view === 'recent'} icon={<Clock3 />} label="最近" onClick={() => setView('recent')} />
+        <button aria-label="创建新故事" className="nav-create"><Sparkles /></button>
+        <NavItem active={false} icon={<MessageCircle />} label="消息" onClick={() => setView('recent')} />
+        <NavItem active={view === 'profile'} icon={<User />} label="我的" onClick={() => setView('profile')} />
+      </nav>
+
+      {view !== 'discover' && (
+        <div className="overlay-panel">
+          <div className="overlay-card">
+            <Button aria-label="关闭" className="absolute right-4 top-4 rounded-full" onClick={() => setView('discover')} size="icon" variant="ghost">
+              <ArrowLeft />
+            </Button>
+            <div className="profile-large">{viewerLabel}</div>
+            <p className="eyebrow mt-5">抢先体验</p>
+            <h2>{view === 'profile' ? '你的故事档案' : '最近的故事'}</h2>
+            <p>{view === 'profile' ? 'Telegram 登录、余额与长期记忆将在下一阶段接入。' : '和林晚的雨夜重逢还在等待你继续。'}</p>
+            <Button className="mt-6 h-10 w-full rounded-xl" onClick={() => view === 'recent' ? openChat(characters[0]) : setView('discover')}>
+              {view === 'recent' ? '继续故事' : '返回发现'}
+            </Button>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}
+
+function NavItem({ active, icon, label, onClick }: { active: boolean; icon: ReactNode; label: string; onClick: () => void }) {
+  return (
+    <button className={active ? 'nav-item nav-item-active' : 'nav-item'} onClick={onClick}>
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+}
