@@ -73,6 +73,36 @@ const rechargePlans = [
 
 type RechargePlan = (typeof rechargePlans)[number];
 
+const characterArtwork: Record<
+  string,
+  { src: string; objectPosition: string }
+> = {
+  'lin-lan': {
+    src: '/characters/lin-lan.webp',
+    objectPosition: '50% 28%',
+  },
+  'su-tao': {
+    src: '/characters/su-tao.webp',
+    objectPosition: '50% 27%',
+  },
+  'tang-yuan': {
+    src: '/characters/tang-yuan.webp',
+    objectPosition: '50% 26%',
+  },
+  'xu-fei': {
+    src: '/characters/xu-fei.webp',
+    objectPosition: '50% 25%',
+  },
+  'gu-wanqing': {
+    src: '/characters/gu-wanqing.webp',
+    objectPosition: '50% 27%',
+  },
+  'jiang-xia': {
+    src: '/characters/jiang-xia.webp',
+    objectPosition: '50% 25%',
+  },
+};
+
 const initialMessages = (character: PublicCharacterProfile): ChatMessage[] => [
   {
     id: 'welcome',
@@ -868,13 +898,7 @@ export function RoleplayApp({
           onClick={() => openChat(characters[0])}
         >
           <div className="featured-art">
-            <Image
-              alt={`${characters[0].name}的故事场景`}
-              className="featured-image"
-              fill
-              sizes="(max-width: 760px) 43vw, 325px"
-              src="/og.png"
-            />
+            <CharacterArtwork character={characters[0]} featured />
             <span className="featured-noise" />
           </div>
           <div className="featured-copy">
@@ -924,7 +948,7 @@ export function RoleplayApp({
                 <div
                   className={`character-art bg-gradient-to-br ${character.accent}`}
                 >
-                  <span className="character-letter">{character.monogram}</span>
+                  <CharacterArtwork character={character} />
                 </div>
                 <div className="character-copy">
                   <h3>{character.name}</h3>
@@ -1089,6 +1113,41 @@ export function RoleplayApp({
         </div>
       )}
     </main>
+  );
+}
+
+function CharacterArtwork({
+  character,
+  featured = false,
+}: {
+  character: PublicCharacterProfile;
+  featured?: boolean;
+}) {
+  const artwork = characterArtwork[character.id];
+  const [imageFailed, setImageFailed] = useState(false);
+  if (!artwork || imageFailed) {
+    return (
+      <span className={featured ? 'featured-monogram' : 'character-letter'}>
+        {character.monogram}
+      </span>
+    );
+  }
+
+  return (
+    <Image
+      alt=""
+      className={featured ? 'featured-image' : 'character-image'}
+      fill
+      onError={() => setImageFailed(true)}
+      priority={featured}
+      sizes={
+        featured
+          ? '(max-width: 520px) 42vw, (max-width: 760px) 43vw, 327px'
+          : '(max-width: 520px) 46vw, (max-width: 760px) 31vw, 230px'
+      }
+      src={artwork.src}
+      style={{ objectPosition: artwork.objectPosition }}
+    />
   );
 }
 
