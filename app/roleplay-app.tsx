@@ -1,19 +1,21 @@
 'use client';
 
 import {
-  type FormEvent,
   type ReactNode,
+  type SyntheticEvent,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
+import Image from 'next/image';
 import {
   ArrowLeft,
   BookOpen,
   Clock3,
   Compass,
+  Database,
   Heart,
   MessageCircle,
   MoreHorizontal,
@@ -28,7 +30,7 @@ import {
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { characterProfiles as characters, type CharacterProfile } from '@/lib/characters';
+import type { PublicCharacterProfile } from '@/lib/characters';
 
 type ChatMessage = {
   id: string;
@@ -37,7 +39,7 @@ type ChatMessage = {
   time: string;
 };
 
-const initialMessages = (character: CharacterProfile): ChatMessage[] => [
+const initialMessages = (character: PublicCharacterProfile): ChatMessage[] => [
   {
     id: 'welcome',
     role: 'assistant',
@@ -62,15 +64,28 @@ function getTelegramHeaders(): Record<string, string> {
   return initData ? { 'X-Telegram-Init-Data': initData } : {};
 }
 
-export function RoleplayApp() {
-  const [view, setView] = useState<'discover' | 'recent' | 'profile' | 'chat'>('discover');
-  const [selected, setSelected] = useState(characters[0]);
-  const [messagesByCharacter, setMessagesByCharacter] = useState<Record<string, ChatMessage[]>>({
-    [characters[0].id]: initialMessages(characters[0]),
+export function RoleplayApp({
+  characters,
+}: {
+  characters: PublicCharacterProfile[];
+}) {
+  const firstCharacter = characters[0]!;
+  const [view, setView] = useState<'discover' | 'recent' | 'profile' | 'chat'>(
+    'discover',
+  );
+  const [selected, setSelected] =
+    useState<PublicCharacterProfile>(firstCharacter);
+  const [messagesByCharacter, setMessagesByCharacter] = useState<
+    Record<string, ChatMessage[]>
+  >({
+    [firstCharacter.id]: initialMessages(firstCharacter),
   });
-  const [conversationIds, setConversationIds] = useState<Record<string, string>>({});
+  const [conversationIds, setConversationIds] = useState<
+    Record<string, string>
+  >({});
   const [draft, setDraft] = useState('');
   const [isReplying, setIsReplying] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [viewerLabel, setViewerLabel] = useState('你');
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -83,6 +98,7 @@ export function RoleplayApp() {
     const telegramWindow = window as Window & {
       Telegram?: {
         WebApp?: {
+          initData?: string;
           ready: () => void;
           expand: () => void;
           setHeaderColor?: (color: string) => void;
@@ -97,7 +113,15 @@ export function RoleplayApp() {
     webApp?.setHeaderColor?.('#0d0f19');
     webApp?.setBackgroundColor?.('#080a12');
     const firstName = webApp?.initDataUnsafe?.user?.first_name?.trim();
-    if (firstName) setViewerLabel(firstName.slice(0, 1));
+    if (firstName) queueMicrotask(() => setViewerLabel(firstName.slice(0, 1)));
+    if (webApp?.initData) {
+      void fetch('/api/admin/session', {
+        headers: { 'X-Telegram-Init-Data': webApp.initData },
+        cache: 'no-store',
+      })
+        .then((response) => setIsAdmin(response.ok))
+        .catch(() => setIsAdmin(false));
+    }
     document.documentElement.classList.add('dark');
   }, []);
 
@@ -129,7 +153,7 @@ export function RoleplayApp() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isReplying]);
 
-  const openChat = useCallback(async (character: CharacterProfile) => {
+  const openChat = useCallback(async (character: PublicCharacterProfile) => {
     setSelected(character);
     setMessagesByCharacter((current) =>
       current[character.id]
@@ -154,21 +178,27 @@ export function RoleplayApp() {
         }>;
       };
       if (data.conversation?.id) {
-        setConversationIds((current) => ({ ...current, [character.id]: data.conversation!.id }));
+        setConversationIds((current) => ({
+          ...current,
+          [character.id]: data.conversation!.id,
+        }));
       }
-      if (data.messages?.length) {
+      const serverMessages = data.messages;
+      if (serverMessages) {
         setMessagesByCharacter((current) => ({
           ...current,
-          [character.id]: data.messages!.map((message) => ({
-            id: message.id,
-            role: message.role,
-            content: message.content,
-            time: new Intl.DateTimeFormat('zh-CN', {
-              hour: '2-digit',
-              minute: '2-digit',
-              hour12: false,
-            }).format(new Date(message.createdAt * 1000)),
-          })),
+          [character.id]: serverMessages.length
+            ? serverMessages.map((message) => ({
+                id: message.id,
+                role: message.role,
+                content: message.content,
+                time: new Intl.DateTimeFormat('zh-CN', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  hour12: false,
+                }).format(new Date(message.createdAt * 1000)),
+              }))
+            : initialMessages(character),
         }));
       }
     } catch {
@@ -191,7 +221,8 @@ export function RoleplayApp() {
         options?: { signal?: AbortSignal },
       ) => void | Promise<void>;
     };
-    const context = (document as Document & { modelContext?: ModelContext }).modelContext;
+    const context = (document as Document & { modelContext?: ModelContext })
+      .modelContext;
     if (!context?.registerTool) return;
     const lifecycle = new AbortController();
     void Promise.resolve(
@@ -199,7 +230,8 @@ export function RoleplayApp() {
         {
           name: 'start_character_story',
           title: '开始角色故事',
-          description: '从角色大厅选择一个角色，并在当前页面打开该角色的聊天故事。',
+          description:
+            '从角色大厅选择一个角色，并在当前页面打开该角色的聊天故事。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -214,22 +246,30 @@ export function RoleplayApp() {
           annotations: { readOnlyHint: false, untrustedContentHint: false },
           async execute(input) {
             const characterId =
-              typeof input === 'object' && input !== null && 'characterId' in input
+              typeof input === 'object' &&
+              input !== null &&
+              'characterId' in input
                 ? String(input.characterId)
                 : '';
-            const character = characters.find((candidate) => candidate.id === characterId);
+            const character = characters.find(
+              (candidate) => candidate.id === characterId,
+            );
             if (!character) throw new Error('请选择有效的角色');
             await openChat(character);
-            return { status: 'opened', characterId: character.id, characterName: character.name };
+            return {
+              status: 'opened',
+              characterId: character.id,
+              characterName: character.name,
+            };
           },
         },
         { signal: lifecycle.signal },
       ),
     ).catch(() => undefined);
     return () => lifecycle.abort();
-  }, [openChat]);
+  }, [characters, openChat]);
 
-  async function submitMessage(event: FormEvent<HTMLFormElement>) {
+  async function submitMessage(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
     const content = draft.trim();
     if (!content || isReplying) return;
@@ -244,7 +284,10 @@ export function RoleplayApp() {
     setIsReplying(true);
     setMessagesByCharacter((current) => ({
       ...current,
-      [selected.id]: [...(current[selected.id] ?? initialMessages(selected)), userMessage],
+      [selected.id]: [
+        ...(current[selected.id] ?? initialMessages(selected)),
+        userMessage,
+      ],
     }));
 
     let assistantMessageId = crypto.randomUUID();
@@ -253,7 +296,10 @@ export function RoleplayApp() {
       const response = await fetch('/api/chat', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...getTelegramHeaders() },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getTelegramHeaders(),
+        },
         body: JSON.stringify({
           characterId: selected.id,
           conversationId: conversationIds[selected.id],
@@ -272,7 +318,9 @@ export function RoleplayApp() {
         const blocks = buffer.split('\n\n');
         buffer = blocks.pop() ?? '';
         for (const block of blocks) {
-          const dataLine = block.split('\n').find((line) => line.startsWith('data: '));
+          const dataLine = block
+            .split('\n')
+            .find((line) => line.startsWith('data: '));
           if (!dataLine) continue;
           const event = JSON.parse(dataLine.slice(6)) as {
             type: 'meta' | 'delta' | 'done';
@@ -316,15 +364,18 @@ export function RoleplayApp() {
         }
       }
     } catch {
-      const errorReply: ChatMessage = {
-        id: assistantMessageId,
-        role: 'assistant',
-        content: '风声盖过了刚才的话。信号似乎断了一下，要不要再对我说一次？',
-        time: nowLabel(),
-      };
       setMessagesByCharacter((current) => ({
         ...current,
-        [selected.id]: [...(current[selected.id] ?? []), errorReply],
+        [selected.id]: [
+          ...(current[selected.id] ?? []),
+          {
+            id: assistantMessageId,
+            role: 'assistant',
+            content:
+              '风声盖过了刚才的话。信号似乎断了一下，要不要再对我说一次？',
+            time: nowLabel(),
+          },
+        ],
       }));
     } finally {
       setIsReplying(false);
@@ -345,14 +396,19 @@ export function RoleplayApp() {
             <ArrowLeft />
           </Button>
           <Avatar className="h-10 w-10 border border-white/10" size="lg">
-            <AvatarFallback className={`bg-gradient-to-br ${selected.accent} font-semibold text-white`}>
+            <AvatarFallback
+              className={`bg-gradient-to-br ${selected.accent} font-semibold text-white`}
+            >
               {selected.monogram}
             </AvatarFallback>
           </Avatar>
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-[15px] font-semibold text-white">{selected.name}</h1>
+            <h1 className="truncate text-[15px] font-semibold text-white">
+              {selected.name}
+            </h1>
             <p className="flex items-center gap-1.5 text-[11px] text-emerald-300/80">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" /> 正在等你
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />{' '}
+              正在等你
             </p>
           </div>
           <Button
@@ -365,32 +421,56 @@ export function RoleplayApp() {
           </Button>
         </header>
 
-        <section aria-label={`与${selected.name}的聊天`} className="chat-thread">
+        <section
+          aria-label={`与${selected.name}的聊天`}
+          className="chat-thread"
+        >
           <div className="scene-chip">
             <Sparkles className="h-3.5 w-3.5" />
             故事开始 · 雨夜重逢
           </div>
           {messages.map((message) => (
             <article
-              className={message.role === 'user' ? 'message-row message-row-user' : 'message-row'}
+              className={
+                message.role === 'user'
+                  ? 'message-row message-row-user'
+                  : 'message-row'
+              }
               key={message.id}
             >
               {message.role === 'assistant' && (
                 <Avatar className="mt-1 h-7 w-7 border border-white/10">
-                  <AvatarFallback className={`bg-gradient-to-br ${selected.accent} text-[11px] text-white`}>
+                  <AvatarFallback
+                    className={`bg-gradient-to-br ${selected.accent} text-[11px] text-white`}
+                  >
                     {selected.monogram}
                   </AvatarFallback>
                 </Avatar>
               )}
               <div>
-                <div className={message.role === 'user' ? 'bubble bubble-user' : 'bubble bubble-character'}>
+                <div
+                  className={
+                    message.role === 'user'
+                      ? 'bubble bubble-user'
+                      : 'bubble bubble-character'
+                  }
+                >
                   {message.content.split('\n').map((line, index) => (
-                    <p className={index ? 'mt-2' : undefined} key={`${message.id}-${index}`}>
+                    <p
+                      className={index ? 'mt-2' : undefined}
+                      key={`${message.id}-${index}`}
+                    >
                       {line || '\u00a0'}
                     </p>
                   ))}
                 </div>
-                <p className={message.role === 'user' ? 'message-time text-right' : 'message-time'}>
+                <p
+                  className={
+                    message.role === 'user'
+                      ? 'message-time text-right'
+                      : 'message-time'
+                  }
+                >
                   {message.time}
                 </p>
               </div>
@@ -399,11 +479,16 @@ export function RoleplayApp() {
           {isReplying && (
             <div className="message-row">
               <Avatar className="mt-1 h-7 w-7 border border-white/10">
-                <AvatarFallback className={`bg-gradient-to-br ${selected.accent} text-[11px] text-white`}>
+                <AvatarFallback
+                  className={`bg-gradient-to-br ${selected.accent} text-[11px] text-white`}
+                >
                   {selected.monogram}
                 </AvatarFallback>
               </Avatar>
-              <div className="typing-bubble" aria-label={`${selected.name}正在输入`}>
+              <div
+                className="typing-bubble"
+                aria-label={`${selected.name}正在输入`}
+              >
                 <span />
                 <span />
                 <span />
@@ -459,7 +544,11 @@ export function RoleplayApp() {
           <p className="eyebrow">周一 · 晚间剧场</p>
           <h1>今晚，想进入谁的故事？</h1>
         </div>
-        <button aria-label="查看个人资料" className="profile-orb" onClick={() => setView('profile')}>
+        <button
+          aria-label="查看个人资料"
+          className="profile-orb"
+          onClick={() => setView('profile')}
+        >
           <span>{viewerLabel}</span>
           <i />
         </button>
@@ -471,14 +560,19 @@ export function RoleplayApp() {
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-4">
-            <p className="text-[12px] font-medium text-white/78">今日免费额度</p>
+            <p className="text-[12px] font-medium text-white/78">
+              今日免费额度
+            </p>
             <p className="text-[11px] text-white/45">还可聊 32 轮</p>
           </div>
           <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/8">
             <div className="h-full w-[68%] rounded-full bg-gradient-to-r from-[#ff9d7a] to-[#ffd08a]" />
           </div>
         </div>
-        <Button className="h-7 rounded-full border-white/10 bg-white/6 px-3 text-[11px] text-white hover:bg-white/12" variant="outline">
+        <Button
+          className="h-7 rounded-full border-white/10 bg-white/6 px-3 text-[11px] text-white hover:bg-white/12"
+          variant="outline"
+        >
           获取更多
         </Button>
       </section>
@@ -489,16 +583,26 @@ export function RoleplayApp() {
             <p className="eyebrow">为你开场</p>
             <h2>编辑精选</h2>
           </div>
-          <Button aria-label="搜索角色" className="glass-icon" size="icon" variant="ghost">
+          <Button
+            aria-label="搜索角色"
+            className="glass-icon"
+            size="icon"
+            variant="ghost"
+          >
             <Search />
           </Button>
         </div>
 
-        <button className="featured-card" onClick={() => openChat(characters[0])}>
+        <button
+          className="featured-card"
+          onClick={() => openChat(characters[0])}
+        >
           <div className="featured-art">
-            <img
-              alt="林晚站在雨夜城市中的故事场景"
+            <Image
+              alt={`${characters[0].name}的故事场景`}
               className="featured-image"
+              fill
+              sizes="(max-width: 760px) 43vw, 325px"
               src="/og.png"
             />
             <span className="featured-noise" />
@@ -506,14 +610,21 @@ export function RoleplayApp() {
           <div className="featured-copy">
             <div className="flex items-center gap-2">
               <span className="live-dot" />
-              <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#ffc5ad]">本周热演</span>
+              <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#ffc5ad]">
+                本周热演
+              </span>
             </div>
-            <h3>林晚</h3>
+            <h3>{characters[0].name}</h3>
             <p className="featured-subtitle">{characters[0].subtitle}</p>
             <p className="featured-description">{characters[0].description}</p>
             <div className="featured-footer">
-              <span><MessageCircle className="h-3.5 w-3.5" /> {characters[0].chats} 人聊过</span>
-              <span className="start-pill">开始故事 <span>→</span></span>
+              <span>
+                <MessageCircle className="h-3.5 w-3.5" /> {characters[0].chats}{' '}
+                人聊过
+              </span>
+              <span className="start-pill">
+                开始故事 <span>→</span>
+              </span>
             </div>
           </div>
         </button>
@@ -525,15 +636,24 @@ export function RoleplayApp() {
             <p className="eyebrow">不同的世界</p>
             <h2>正在流行</h2>
           </div>
-          <Button className="text-xs text-white/48 hover:bg-white/5 hover:text-white" variant="ghost">
+          <Button
+            className="text-xs text-white/48 hover:bg-white/5 hover:text-white"
+            variant="ghost"
+          >
             查看全部
           </Button>
         </div>
         <div className="character-grid">
           {characters.slice(1).map((character) => (
             <article className="character-card" key={character.id}>
-              <button className="character-main" onClick={() => openChat(character)}>
-                <div className={`character-art bg-gradient-to-br ${character.accent}`}>
+              <button
+                aria-label={`打开${character.name}的故事`}
+                className="character-main"
+                onClick={() => openChat(character)}
+              >
+                <div
+                  className={`character-art bg-gradient-to-br ${character.accent}`}
+                >
                   <span className="character-letter">{character.monogram}</span>
                 </div>
                 <div className="character-copy">
@@ -541,12 +661,17 @@ export function RoleplayApp() {
                   <p>{character.subtitle}</p>
                   <div className="mt-3 flex flex-wrap gap-1.5">
                     {character.tags.map((tag) => (
-                      <span className="tag" key={tag}>{tag}</span>
+                      <span className="tag" key={tag}>
+                        {tag}
+                      </span>
                     ))}
                   </div>
                 </div>
               </button>
-              <button aria-label={`收藏${character.name}`} className="heart-button">
+              <button
+                aria-label={`收藏${character.name}`}
+                className="heart-button"
+              >
                 <Heart className="h-3.5 w-3.5" />
               </button>
             </article>
@@ -555,26 +680,76 @@ export function RoleplayApp() {
       </section>
 
       <nav aria-label="主导航" className="bottom-nav">
-        <NavItem active={view === 'discover'} icon={<Compass />} label="发现" onClick={() => setView('discover')} />
-        <NavItem active={view === 'recent'} icon={<Clock3 />} label="最近" onClick={() => setView('recent')} />
-        <button aria-label="创建新故事" className="nav-create"><Sparkles /></button>
-        <NavItem active={false} icon={<MessageCircle />} label="消息" onClick={() => setView('recent')} />
-        <NavItem active={view === 'profile'} icon={<User />} label="我的" onClick={() => setView('profile')} />
+        <NavItem
+          active={view === 'discover'}
+          icon={<Compass />}
+          label="发现"
+          onClick={() => setView('discover')}
+        />
+        <NavItem
+          active={view === 'recent'}
+          icon={<Clock3 />}
+          label="最近"
+          onClick={() => setView('recent')}
+        />
+        <button aria-label="创建新故事" className="nav-create">
+          <Sparkles />
+        </button>
+        <NavItem
+          active={false}
+          icon={<MessageCircle />}
+          label="消息"
+          onClick={() => setView('recent')}
+        />
+        <NavItem
+          active={view === 'profile'}
+          icon={<User />}
+          label="我的"
+          onClick={() => setView('profile')}
+        />
       </nav>
 
       {view !== 'discover' && (
         <div className="overlay-panel">
           <div className="overlay-card">
-            <Button aria-label="关闭" className="absolute right-4 top-4 rounded-full" onClick={() => setView('discover')} size="icon" variant="ghost">
+            <Button
+              aria-label="关闭"
+              className="absolute right-4 top-4 rounded-full"
+              onClick={() => setView('discover')}
+              size="icon"
+              variant="ghost"
+            >
               <ArrowLeft />
             </Button>
             <div className="profile-large">{viewerLabel}</div>
             <p className="eyebrow mt-5">抢先体验</p>
             <h2>{view === 'profile' ? '你的故事档案' : '最近的故事'}</h2>
-            <p>{view === 'profile' ? 'Telegram 登录、余额与长期记忆将在下一阶段接入。' : '和林晚的雨夜重逢还在等待你继续。'}</p>
-            <Button className="mt-6 h-10 w-full rounded-xl" onClick={() => view === 'recent' ? openChat(characters[0]) : setView('discover')}>
-              {view === 'recent' ? '继续故事' : '返回发现'}
-            </Button>
+            <p>
+              {view === 'profile'
+                ? 'Telegram 登录、余额与长期记忆将在下一阶段接入。'
+                : `和${characters[0].name}的故事还在等待你继续。`}
+            </p>
+            <div className="mt-6 grid gap-2">
+              {view === 'profile' && isAdmin && (
+                <Button
+                  className="h-10 w-full rounded-xl"
+                  onClick={() => window.location.assign('/admin')}
+                  variant="secondary"
+                >
+                  <Database /> 数据后台
+                </Button>
+              )}
+              <Button
+                className="h-10 w-full rounded-xl"
+                onClick={() =>
+                  view === 'recent'
+                    ? openChat(characters[0])
+                    : setView('discover')
+                }
+              >
+                {view === 'recent' ? '继续故事' : '返回发现'}
+              </Button>
+            </div>
           </div>
         </div>
       )}
@@ -582,9 +757,22 @@ export function RoleplayApp() {
   );
 }
 
-function NavItem({ active, icon, label, onClick }: { active: boolean; icon: ReactNode; label: string; onClick: () => void }) {
+function NavItem({
+  active,
+  icon,
+  label,
+  onClick,
+}: {
+  active: boolean;
+  icon: ReactNode;
+  label: string;
+  onClick: () => void;
+}) {
   return (
-    <button className={active ? 'nav-item nav-item-active' : 'nav-item'} onClick={onClick}>
+    <button
+      className={active ? 'nav-item nav-item-active' : 'nav-item'}
+      onClick={onClick}
+    >
       {icon}
       <span>{label}</span>
     </button>

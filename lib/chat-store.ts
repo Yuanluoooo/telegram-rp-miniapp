@@ -7,6 +7,14 @@ export type StoredMessage = {
   createdAt: number;
 };
 
+export async function getUserStatus(db: D1Database, userId: string) {
+  const user = await db
+    .prepare('SELECT status FROM users WHERE id = ?1 LIMIT 1')
+    .bind(userId)
+    .first<{ status: string }>();
+  return user?.status;
+}
+
 export async function findLatestConversation(
   db: D1Database,
   userId: string,
@@ -21,7 +29,12 @@ export async function findLatestConversation(
        LIMIT 1`,
     )
     .bind(userId, characterId)
-    .first<{ id: string; title: string; summary: string; lastMessageAt: number }>();
+    .first<{
+      id: string;
+      title: string;
+      summary: string;
+      lastMessageAt: number;
+    }>();
 }
 
 export async function listMessages(db: D1Database, conversationId: string) {
@@ -29,7 +42,7 @@ export async function listMessages(db: D1Database, conversationId: string) {
     .prepare(
       `SELECT id, role, content, created_at AS createdAt
        FROM messages
-       WHERE conversation_id = ?1
+       WHERE conversation_id = ?1 AND status = 'complete'
        ORDER BY created_at ASC, rowid ASC
        LIMIT 80`,
     )
@@ -83,7 +96,13 @@ export async function saveUserMessage({
             `INSERT INTO conversations (id, user_id, character_id, title, summary, last_message_at, created_at)
              VALUES (?1, ?2, ?3, ?4, '', ?5, ?5)`,
           )
-          .bind(conversationId, viewer.id, characterId, `与${characterName}的故事`, now)
+          .bind(
+            conversationId,
+            viewer.id,
+            characterId,
+            `与${characterName}的故事`,
+            now,
+          )
       : db
           .prepare(
             `UPDATE conversations

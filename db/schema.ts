@@ -1,5 +1,11 @@
 import { sql } from 'drizzle-orm';
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import {
+  index,
+  integer,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/sqlite-core';
 
 export const users = sqliteTable(
   'users',
@@ -10,10 +16,18 @@ export const users = sqliteTable(
     username: text('username'),
     locale: text('locale').notNull().default('zh-CN'),
     status: text('status').notNull().default('active'),
-    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
-    updatedAt: integer('updated_at').notNull().default(sql`(unixepoch())`),
+    createdAt: integer('created_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+    updatedAt: integer('updated_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+    adminVersion: integer('admin_version').notNull().default(0),
+    lastAdminRequestId: text('last_admin_request_id'),
   },
-  (table) => [uniqueIndex('users_telegram_user_id_unique').on(table.telegramUserId)],
+  (table) => [
+    uniqueIndex('users_telegram_user_id_unique').on(table.telegramUserId),
+  ],
 );
 
 export const characters = sqliteTable(
@@ -31,8 +45,14 @@ export const characters = sqliteTable(
     monogram: text('monogram').notNull(),
     status: text('status').notNull().default('published'),
     chatCount: integer('chat_count').notNull().default(0),
-    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
-    updatedAt: integer('updated_at').notNull().default(sql`(unixepoch())`),
+    createdAt: integer('created_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+    updatedAt: integer('updated_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+    adminVersion: integer('admin_version').notNull().default(0),
+    lastAdminRequestId: text('last_admin_request_id'),
   },
   (table) => [uniqueIndex('characters_slug_unique').on(table.slug)],
 );
@@ -45,12 +65,24 @@ export const conversations = sqliteTable(
     characterId: text('character_id').notNull(),
     title: text('title').notNull(),
     summary: text('summary').notNull().default(''),
-    lastMessageAt: integer('last_message_at').notNull().default(sql`(unixepoch())`),
-    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+    lastMessageAt: integer('last_message_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+    createdAt: integer('created_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+    adminVersion: integer('admin_version').notNull().default(0),
+    lastAdminRequestId: text('last_admin_request_id'),
   },
   (table) => [
-    index('conversations_user_recent_idx').on(table.userId, table.lastMessageAt),
-    index('conversations_user_character_idx').on(table.userId, table.characterId),
+    index('conversations_user_recent_idx').on(
+      table.userId,
+      table.lastMessageAt,
+    ),
+    index('conversations_user_character_idx').on(
+      table.userId,
+      table.characterId,
+    ),
   ],
 );
 
@@ -65,9 +97,18 @@ export const messages = sqliteTable(
     promptTokens: integer('prompt_tokens').notNull().default(0),
     completionTokens: integer('completion_tokens').notNull().default(0),
     status: text('status').notNull().default('complete'),
-    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+    createdAt: integer('created_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+    adminVersion: integer('admin_version').notNull().default(0),
+    lastAdminRequestId: text('last_admin_request_id'),
   },
-  (table) => [index('messages_conversation_created_idx').on(table.conversationId, table.createdAt)],
+  (table) => [
+    index('messages_conversation_created_idx').on(
+      table.conversationId,
+      table.createdAt,
+    ),
+  ],
 );
 
 export const usageLedger = sqliteTable(
@@ -79,9 +120,13 @@ export const usageLedger = sqliteTable(
     amount: integer('amount').notNull(),
     referenceId: text('reference_id'),
     balanceAfter: integer('balance_after').notNull(),
-    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+    createdAt: integer('created_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
   },
-  (table) => [index('usage_ledger_user_created_idx').on(table.userId, table.createdAt)],
+  (table) => [
+    index('usage_ledger_user_created_idx').on(table.userId, table.createdAt),
+  ],
 );
 
 export const payments = sqliteTable(
@@ -92,9 +137,13 @@ export const payments = sqliteTable(
     telegramChargeId: text('telegram_charge_id'),
     stars: integer('stars').notNull(),
     status: text('status').notNull().default('pending'),
-    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+    createdAt: integer('created_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
   },
-  (table) => [uniqueIndex('payments_telegram_charge_unique').on(table.telegramChargeId)],
+  (table) => [
+    uniqueIndex('payments_telegram_charge_unique').on(table.telegramChargeId),
+  ],
 );
 
 export const reports = sqliteTable(
@@ -106,7 +155,39 @@ export const reports = sqliteTable(
     messageId: text('message_id'),
     reason: text('reason').notNull(),
     status: text('status').notNull().default('open'),
-    createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+    createdAt: integer('created_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+    adminVersion: integer('admin_version').notNull().default(0),
+    lastAdminRequestId: text('last_admin_request_id'),
   },
-  (table) => [index('reports_status_created_idx').on(table.status, table.createdAt)],
+  (table) => [
+    index('reports_status_created_idx').on(table.status, table.createdAt),
+  ],
+);
+
+export const adminAuditLogs = sqliteTable(
+  'admin_audit_logs',
+  {
+    id: text('id').primaryKey(),
+    requestId: text('request_id').notNull(),
+    requestFingerprint: text('request_fingerprint').notNull(),
+    adminTelegramUserId: text('admin_telegram_user_id').notNull(),
+    action: text('action').notNull(),
+    tableName: text('table_name').notNull(),
+    recordId: text('record_id').notNull(),
+    beforeJson: text('before_json').notNull(),
+    afterJson: text('after_json').notNull(),
+    createdAt: integer('created_at')
+      .notNull()
+      .default(sql`(unixepoch())`),
+  },
+  (table) => [
+    uniqueIndex('admin_audit_logs_request_id_unique').on(table.requestId),
+    index('admin_audit_logs_admin_created_idx').on(
+      table.adminTelegramUserId,
+      table.createdAt,
+    ),
+    index('admin_audit_logs_record_idx').on(table.tableName, table.recordId),
+  ],
 );

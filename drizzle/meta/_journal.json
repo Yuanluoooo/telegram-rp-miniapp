@@ -8,6 +8,13 @@
       "when": 1788784363431,
       "tag": "0000_mighty_revanche",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1788848190000,
+      "tag": "0001_majestic_spectrum",
+      "breakpoints": true
     }
   ]
 }
