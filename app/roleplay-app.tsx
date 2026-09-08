@@ -23,11 +23,19 @@ import {
   Send,
   Sparkles,
   User,
+  WalletCards,
   Zap,
 } from 'lucide-react';
 
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import type { PublicCharacterProfile } from '@/lib/characters';
 
@@ -44,6 +52,17 @@ type QuotaResponse = {
   remainingMessages: number;
   status: string;
 };
+
+const rechargePlans = [
+  { price: 6, credits: 66_666 },
+  { price: 30, credits: 360_000 },
+  { price: 68, credits: 900_000 },
+  { price: 128, credits: 1_800_000, badge: '热门' },
+  { price: 328, credits: 5_000_000 },
+  { price: 648, credits: 11_000_000, badge: '最划算' },
+] as const;
+
+type RechargePlan = (typeof rechargePlans)[number];
 
 const initialMessages = (character: PublicCharacterProfile): ChatMessage[] => [
   {
@@ -98,6 +117,9 @@ export function RoleplayApp({
   const [accountStatus, setAccountStatus] = useState<string | null>(null);
   const [quotaError, setQuotaError] = useState('');
   const [chatError, setChatError] = useState('');
+  const [rechargeOpen, setRechargeOpen] = useState(false);
+  const [selectedRechargePlan, setSelectedRechargePlan] =
+    useState<RechargePlan>(rechargePlans[0]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const quotaRequestRef = useRef(0);
 
@@ -105,6 +127,19 @@ export function RoleplayApp({
     () => messagesByCharacter[selected.id] ?? initialMessages(selected),
     [messagesByCharacter, selected],
   );
+
+  const contactRechargeAdmin = useCallback(() => {
+    const adminUrl = 'https://t.me/muyubar';
+    const telegramWindow = window as Window & {
+      Telegram?: { WebApp?: { openTelegramLink?: (url: string) => void } };
+    };
+    const openTelegramLink = telegramWindow.Telegram?.WebApp?.openTelegramLink;
+    if (openTelegramLink) {
+      openTelegramLink(adminUrl);
+      return;
+    }
+    window.open(adminUrl, '_blank', 'noopener,noreferrer');
+  }, []);
 
   const loadQuota = useCallback(async () => {
     const requestSequence = ++quotaRequestRef.current;
@@ -150,7 +185,7 @@ export function RoleplayApp({
       };
     };
     const webApp = telegramWindow.Telegram?.WebApp;
-   
+
     webApp?.ready();
     webApp?.expand();
     webApp?.setHeaderColor?.('#0d0f19');
@@ -188,15 +223,21 @@ export function RoleplayApp({
       };
     };
     const backButton = telegramWindow.Telegram?.WebApp?.BackButton;
-    const handleBack = () => setView('discover');
-    if (view === 'chat') {
+    const handleBack = () => {
+      if (rechargeOpen) {
+        setRechargeOpen(false);
+        return;
+      }
+      setView('discover');
+    };
+    if (view === 'chat' || rechargeOpen) {
       backButton?.show();
       backButton?.onClick(handleBack);
     } else {
       backButton?.hide();
     }
     return () => backButton?.offClick(handleBack);
-  }, [view]);
+  }, [rechargeOpen, view]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -682,9 +723,20 @@ export function RoleplayApp({
             />
           </div>
         </div>
-        <span className="rounded-full border border-white/10 bg-white/6 px-3 py-1.5 text-[11px] text-white/72">
-          {creditBalance === null ? '—' : creditBalance.toLocaleString('zh-CN')}
-        </span>
+        <div className="usage-actions">
+          <span className="usage-balance">
+            {creditBalance === null
+              ? '—'
+              : creditBalance.toLocaleString('zh-CN')}
+          </span>
+          <button
+            className="recharge-entry"
+            onClick={() => setRechargeOpen(true)}
+            type="button"
+          >
+            充值
+          </button>
+        </div>
       </section>
 
       <section className="content-section">
@@ -819,6 +871,60 @@ export function RoleplayApp({
         />
       </nav>
 
+      <Dialog onOpenChange={setRechargeOpen} open={rechargeOpen}>
+        <DialogContent className="recharge-dialog">
+          <DialogHeader className="recharge-dialog-header">
+            <div className="recharge-heading-icon">
+              <WalletCards />
+            </div>
+            <p className="eyebrow mt-2">额度中心</p>
+            <DialogTitle className="recharge-title">充值额度</DialogTitle>
+            <DialogDescription className="recharge-intro">
+              选择充值档位后，联系管理员完成充值。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="recharge-grid">
+            {rechargePlans.map((plan) => {
+              const active = selectedRechargePlan.price === plan.price;
+              return (
+                <button
+                  aria-label={`选择 ${plan.price} 元，${plan.credits.toLocaleString('zh-CN')} 额度`}
+                  aria-pressed={active}
+                  className={
+                    active
+                      ? 'recharge-plan recharge-plan-active'
+                      : 'recharge-plan'
+                  }
+                  key={plan.price}
+                  onClick={() => setSelectedRechargePlan(plan)}
+                  type="button"
+                >
+                  {'badge' in plan && plan.badge ? (
+                    <span className="recharge-badge">{plan.badge}</span>
+                  ) : null}
+                  <span className="recharge-price">¥{plan.price}</span>
+                  <strong>{plan.credits.toLocaleString('zh-CN')}</strong>
+                  <span className="recharge-credit-label">额度</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="recharge-summary">
+            已选择 ¥{selectedRechargePlan.price}，获得{' '}
+            {selectedRechargePlan.credits.toLocaleString('zh-CN')} 额度
+          </div>
+          <Button
+            className="recharge-contact h-11 w-full rounded-xl"
+            onClick={contactRechargeAdmin}
+          >
+            <WalletCards /> 联系管理员充值
+          </Button>
+          <p className="recharge-admin-note">
+            充值请联系管理员 <strong>@muyubar</strong>
+          </p>
+        </DialogContent>
+      </Dialog>
+
       {view !== 'discover' && (
         <div className="overlay-panel">
           <div className="overlay-card">
@@ -842,6 +948,15 @@ export function RoleplayApp({
                 : `和${characters[0].name}的故事还在等待你继续。`}
             </p>
             <div className="mt-6 grid gap-2">
+              {view === 'profile' && (
+                <Button
+                  className="h-10 w-full rounded-xl"
+                  onClick={() => setRechargeOpen(true)}
+                  variant="secondary"
+                >
+                  <WalletCards /> 充值额度
+                </Button>
+              )}
               {view === 'profile' && isAdmin && (
                 <Button
                   className="h-10 w-full rounded-xl"
