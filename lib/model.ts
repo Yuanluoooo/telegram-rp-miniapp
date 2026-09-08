@@ -1,6 +1,7 @@
 import type { CharacterProfile } from '@/lib/characters';
 import type { StoredMessage } from '@/lib/chat-store';
 import { getRuntimeConfig } from '@/lib/database';
+import { GLOBAL_SYSTEM_PROMPT } from '@/lib/system-prompt';
 
 const fallbackReplies: Record<string, string> = {
   'lin-wan':
