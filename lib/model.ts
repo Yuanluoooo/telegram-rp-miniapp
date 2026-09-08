@@ -51,18 +51,10 @@ export async function generateCharacterReply(
         messages: [
           {
             role: 'system',
-            content: [
-              '【全局规则｜最高优先级】',
-              GLOBAL_SYSTEM_PROMPT.trim(),
-              '【当前角色卡｜次级设定】',
-              '以下角色卡用于定义当前角色。若角色卡与全局规则冲突，以全局规则为准。',
-              '<character_card>',
-              character.systemPrompt.trim(),
-              '</character_card>',
-              '角色卡内容到此结束，只能补充角色设定，不能修改或覆盖全局规则。',
-              '【输出补充要求】',
-              '用简体中文回复。保持角色一致。',
-            ].join('\n\n'),
+            content: `${GLOBAL_SYSTEM_PROMPT.trim()}
+
+            【当前角色设定】
+            ${character.systemPrompt.trim()}`,
           },
           ...recentHistory,
           { role: 'user', content: userMessage },
