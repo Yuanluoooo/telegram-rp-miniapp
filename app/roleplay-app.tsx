@@ -55,6 +55,16 @@ type ChatMessage = {
   time: string;
 };
 
+type AppView = 'discover' | 'recent' | 'messages' | 'profile' | 'chat';
+
+type ConversationPreview = {
+  conversationId: string;
+  characterId: string;
+  lastMessage: string;
+  lastMessageRole: 'assistant' | 'user';
+  lastMessageAt: number;
+};
+
 type QuotaResponse = {
   balance: number;
   messageCost: number;
@@ -120,6 +130,38 @@ function nowLabel() {
   }).format(new Date());
 }
 
+function currentTheatreLabel() {
+  const weekdayLabels = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  return `${weekdayLabels[new Date().getDay()]} · 晚间剧场`;
+}
+
+function conversationTimeLabel(timestamp: number) {
+  const messageDate = new Date(timestamp * 1_000);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const messageDay = new Date(
+    messageDate.getFullYear(),
+    messageDate.getMonth(),
+    messageDate.getDate(),
+  );
+  const dayDifference = Math.round(
+    (today.getTime() - messageDay.getTime()) / 86_400_000,
+  );
+
+  if (dayDifference === 0) {
+    return new Intl.DateTimeFormat('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(messageDate);
+  }
+  if (dayDifference === 1) return '昨天';
+  if (messageDate.getFullYear() === now.getFullYear()) {
+    return `${messageDate.getMonth() + 1}月${messageDate.getDate()}日`;
+  }
+  return `${messageDate.getFullYear()}/${messageDate.getMonth() + 1}/${messageDate.getDate()}`;
+}
+
 function getTelegramHeaders(): Record<string, string> {
   const telegramWindow = window as Window & {
     Telegram?: { WebApp?: { initData?: string } };
@@ -134,9 +176,8 @@ export function RoleplayApp({
   characters: PublicCharacterProfile[];
 }) {
   const firstCharacter = characters[0]!;
-  const [view, setView] = useState<'discover' | 'recent' | 'profile' | 'chat'>(
-    'discover',
-  );
+  const [view, setView] = useState<AppView>('discover');
+  const [theatreLabel, setTheatreLabel] = useState('今日 · 晚间剧场');
   const [selected, setSelected] =
     useState<PublicCharacterProfile>(firstCharacter);
   const [messagesByCharacter, setMessagesByCharacter] = useState<
@@ -161,11 +202,20 @@ export function RoleplayApp({
   const [resetOpen, setResetOpen] = useState(false);
   const [resetError, setResetError] = useState('');
   const [isResetting, setIsResetting] = useState(false);
+  const [conversationPreviews, setConversationPreviews] = useState<
+    ConversationPreview[]
+  >([]);
+  const [conversationListStatus, setConversationListStatus] = useState<
+    'idle' | 'loading' | 'ready' | 'error'
+  >('idle');
+  const [conversationListError, setConversationListError] = useState('');
   const [selectedRechargePlan, setSelectedRechargePlan] =
     useState<RechargePlan>(rechargePlans[0]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const quotaRequestRef = useRef(0);
   const conversationRequestRef = useRef(0);
+  const conversationListRequestRef = useRef(0);
+  const chatReturnViewRef = useRef<'discover' | 'messages'>('discover');
 
   const messages = useMemo(
     () => messagesByCharacter[selected.id] ?? initialMessages(selected),
@@ -215,6 +265,40 @@ export function RoleplayApp({
     }
   }, []);
 
+  const loadConversationPreviews = useCallback(async () => {
+    const requestSequence = ++conversationListRequestRef.current;
+    setConversationListStatus('loading');
+    setConversationListError('');
+    try {
+      const response = await fetch('/api/conversations', {
+        headers: getTelegramHeaders(),
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(body?.error || `消息加载失败（${response.status}）`);
+      }
+
+      const data = (await response.json()) as {
+        conversations?: ConversationPreview[];
+      };
+      if (conversationListRequestRef.current !== requestSequence) return;
+      setConversationPreviews(
+        Array.isArray(data.conversations) ? data.conversations : [],
+      );
+      setConversationListStatus('ready');
+    } catch (error) {
+      if (conversationListRequestRef.current !== requestSequence) return;
+      setConversationListError(
+        error instanceof Error ? error.message : '消息暂时加载失败',
+      );
+      setConversationListStatus('error');
+    }
+  }, []);
+
   useEffect(() => {
     const telegramWindow = window as Window & {
       Telegram?: {
@@ -249,6 +333,21 @@ export function RoleplayApp({
   }, [loadQuota]);
 
   useEffect(() => {
+    const syncTheatreLabel = () => setTheatreLabel(currentTheatreLabel());
+    syncTheatreLabel();
+    const timer = window.setInterval(syncTheatreLabel, 60_000);
+    document.addEventListener('visibilitychange', syncTheatreLabel);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', syncTheatreLabel);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (view === 'messages') void loadConversationPreviews();
+  }, [loadConversationPreviews, view]);
+
+  useEffect(() => {
     const timer = window.setInterval(() => void loadQuota(), 30_000);
     return () => window.clearInterval(timer);
   }, [loadQuota]);
@@ -276,7 +375,7 @@ export function RoleplayApp({
         setRechargeOpen(false);
         return;
       }
-      setView('discover');
+      setView(view === 'chat' ? chatReturnViewRef.current : 'discover');
     };
     if (view === 'chat' || rechargeOpen || resetOpen) {
       backButton?.show();
@@ -301,7 +400,11 @@ export function RoleplayApp({
         ? current
         : { ...current, [character.id]: initialMessages(character) },
     );
-    setView('chat');
+    setView((currentView) => {
+      chatReturnViewRef.current =
+        currentView === 'messages' ? 'messages' : 'discover';
+      return 'chat';
+    });
 
     try {
       const response = await fetch(
@@ -388,6 +491,9 @@ export function RoleplayApp({
         ...current,
         [character.id]: initialMessages(character),
       }));
+      setConversationPreviews((current) =>
+        current.filter((conversation) => conversation.characterId !== character.id),
+      );
       setDraft('');
       setChatNotice(`已清空与${character.name}的历史，对话重新开始`);
       setResetOpen(false);

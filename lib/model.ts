@@ -49,16 +49,16 @@ export async function generateCharacterReply(
       body: JSON.stringify({
         model: config.modelName,
         messages: [
-            {
-              role: 'system',
-             content: GLOBAL_SYSTEM_PROMPT.trim(),
-           },
-           ...recentHistory,
            {
-             role: 'user',
-             content: userMessage,
-           },
-        ],
+             role: 'system',
+             content: `${GLOBAL_SYSTEM_PROMPT}
+
+          【当前角色资料】
+          ${character.systemPrompt}`,
+            },
+           ...recentHistory,
+           { role: 'user', content: userMessage },
+          ]
         temperature: 0.9,
       }),
     },

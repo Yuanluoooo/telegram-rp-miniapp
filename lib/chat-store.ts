@@ -5,6 +5,14 @@ export type StoredMessage = {
   createdAt: number;
 };
 
+export type RecentConversation = {
+  conversationId: string;
+  characterId: string;
+  lastMessage: string;
+  lastMessageRole: 'assistant' | 'user';
+  lastMessageAt: number;
+};
+
 export async function findLatestConversation(
   db: D1Database,
   userId: string,
@@ -15,7 +23,7 @@ export async function findLatestConversation(
       `SELECT id, title, summary, last_message_at AS lastMessageAt
        FROM conversations
        WHERE user_id = ?1 AND character_id = ?2
-       ORDER BY last_message_at DESC
+       ORDER BY last_message_at DESC, created_at DESC, id DESC
        LIMIT 1`,
     )
     .bind(userId, characterId)
@@ -25,6 +33,76 @@ export async function findLatestConversation(
       summary: string;
       lastMessageAt: number;
     }>();
+}
+
+export async function listRecentConversations(
+  db: D1Database,
+  userId: string,
+) {
+  const result = await db
+    .prepare(
+      `WITH ranked_conversations AS (
+         SELECT
+           conversation.id,
+           conversation.character_id,
+           conversation.last_message_at,
+           conversation.created_at,
+           ROW_NUMBER() OVER (
+             PARTITION BY conversation.character_id
+             ORDER BY
+               conversation.last_message_at DESC,
+               conversation.created_at DESC,
+               conversation.id DESC
+           ) AS recent_rank
+         FROM conversations conversation
+         WHERE conversation.user_id = ?1
+           AND EXISTS (
+             SELECT 1
+             FROM messages existing_message
+             WHERE existing_message.conversation_id = conversation.id
+               AND existing_message.status = 'complete'
+           )
+       )
+       SELECT
+         recent_conversation.id AS conversationId,
+         recent_conversation.character_id AS characterId,
+         latest_message.role AS lastMessageRole,
+         substr(
+           trim(
+             replace(
+               replace(latest_message.content, char(13), ' '),
+               char(10),
+               ' '
+             )
+           ),
+           1,
+           180
+         ) AS lastMessage,
+         latest_message.created_at AS lastMessageAt
+       FROM ranked_conversations recent_conversation
+       JOIN characters character
+         ON character.id = recent_conversation.character_id
+        AND character.status = 'published'
+       JOIN messages latest_message
+         ON latest_message.rowid = (
+           SELECT candidate_message.rowid
+           FROM messages candidate_message
+           WHERE candidate_message.conversation_id = recent_conversation.id
+             AND candidate_message.status = 'complete'
+           ORDER BY candidate_message.created_at DESC, candidate_message.rowid DESC
+           LIMIT 1
+         )
+       WHERE recent_conversation.recent_rank = 1
+       ORDER BY
+         latest_message.created_at DESC,
+         recent_conversation.last_message_at DESC,
+         recent_conversation.id DESC
+       LIMIT 100`,
+    )
+    .bind(userId)
+    .all<RecentConversation>();
+
+  return result.results;
 }
 
 export async function listMessages(db: D1Database, conversationId: string) {
