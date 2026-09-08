@@ -15,6 +15,13 @@
       "when": 1788848190000,
       "tag": "0001_majestic_spectrum",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1788850846248,
+      "tag": "0002_lowly_makkari",
+      "breakpoints": true
     }
   ]
 }

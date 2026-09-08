@@ -1,19 +1,9 @@
-import type { Viewer } from '@/lib/telegram-auth';
-
 export type StoredMessage = {
   id: string;
   role: 'assistant' | 'user';
   content: string;
   createdAt: number;
 };
-
-export async function getUserStatus(db: D1Database, userId: string) {
-  const user = await db
-    .prepare('SELECT status FROM users WHERE id = ?1 LIMIT 1')
-    .bind(userId)
-    .first<{ status: string }>();
-  return user?.status;
-}
 
 export async function findLatestConversation(
   db: D1Database,
@@ -51,98 +41,72 @@ export async function listMessages(db: D1Database, conversationId: string) {
   return result.results;
 }
 
-export async function saveUserMessage({
-  db,
-  viewer,
-  conversationId,
-  characterId,
-  characterName,
-  messageId,
-  content,
-  isNewConversation,
-}: {
-  db: D1Database;
-  viewer: Viewer;
-  conversationId: string;
-  characterId: string;
-  characterName: string;
-  messageId: string;
-  content: string;
-  isNewConversation: boolean;
-}) {
-  const now = Math.floor(Date.now() / 1000);
-  const statements = [
-    db
-      .prepare(
-        `INSERT INTO users (id, telegram_user_id, display_name, username, locale, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6)
-         ON CONFLICT(id) DO UPDATE SET
-           display_name = excluded.display_name,
-           username = excluded.username,
-           locale = excluded.locale,
-           updated_at = excluded.updated_at`,
-      )
-      .bind(
-        viewer.id,
-        viewer.telegramUserId ?? null,
-        viewer.displayName,
-        viewer.username ?? null,
-        viewer.locale,
-        now,
-      ),
-    isNewConversation
-      ? db
-          .prepare(
-            `INSERT INTO conversations (id, user_id, character_id, title, summary, last_message_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, '', ?5, ?5)`,
-          )
-          .bind(
-            conversationId,
-            viewer.id,
-            characterId,
-            `与${characterName}的故事`,
-            now,
-          )
-      : db
-          .prepare(
-            `UPDATE conversations
-             SET last_message_at = ?1
-             WHERE id = ?2 AND user_id = ?3`,
-          )
-          .bind(now, conversationId, viewer.id),
-    db
-      .prepare(
-        `INSERT INTO messages (id, conversation_id, role, content, status, created_at)
-         VALUES (?1, ?2, 'user', ?3, 'complete', ?4)`,
-      )
-      .bind(messageId, conversationId, content, now),
-  ];
-  await db.batch(statements);
-}
-
 export async function saveAssistantMessage({
   db,
+  userId,
   conversationId,
+  userMessageId,
   messageId,
   content,
   model,
 }: {
   db: D1Database;
+  userId: string;
   conversationId: string;
+  userMessageId: string;
   messageId: string;
   content: string;
   model: string;
 }) {
   const now = Math.floor(Date.now() / 1000);
-  await db.batch([
+  const refundReference = `message_refund:${userId}:${userMessageId}`;
+  const [, assistantResult] = await db.batch([
     db
       .prepare(
-        `INSERT INTO messages (id, conversation_id, role, content, model, status, created_at)
-         VALUES (?1, ?2, 'assistant', ?3, ?4, 'complete', ?5)`,
+        `UPDATE messages
+         SET status = 'complete',
+             admin_version = admin_version + 1,
+             last_admin_request_id = NULL
+         WHERE id = ?1 AND conversation_id = ?2
+           AND role = 'user' AND status = 'processing'
+           AND NOT EXISTS (
+             SELECT 1 FROM usage_ledger WHERE reference_id = ?3
+           )`,
       )
-      .bind(messageId, conversationId, content, model, now),
+      .bind(userMessageId, conversationId, refundReference),
     db
-      .prepare(`UPDATE conversations SET last_message_at = ?1 WHERE id = ?2`)
-      .bind(now, conversationId),
+      .prepare(
+        `INSERT INTO messages
+           (id, conversation_id, role, content, model, status, created_at)
+         SELECT ?1, ?2, 'assistant', ?3, ?4, 'complete', ?5
+         WHERE EXISTS (
+           SELECT 1 FROM messages
+           WHERE id = ?6 AND conversation_id = ?2
+             AND role = 'user' AND status = 'complete'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM usage_ledger WHERE reference_id = ?7
+         )`,
+      )
+      .bind(
+        messageId,
+        conversationId,
+        content,
+        model,
+        now,
+        userMessageId,
+        refundReference,
+      ),
+    db
+      .prepare(
+        `UPDATE conversations
+         SET last_message_at = ?1
+         WHERE id = ?2
+           AND EXISTS (SELECT 1 FROM messages WHERE id = ?3)`,
+      )
+      .bind(now, conversationId, messageId),
   ]);
+  if (Number(assistantResult.meta?.changes ?? 0) !== 1) {
+    throw new Error('Assistant response was not finalized');
+  }
 }

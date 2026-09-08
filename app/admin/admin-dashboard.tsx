@@ -80,7 +80,7 @@ type RecordsResponse = {
 type FieldSpec = {
   key: string;
   label: string;
-  kind?: 'input' | 'textarea' | 'select';
+  kind?: 'input' | 'number' | 'textarea' | 'select';
   options?: Array<{ value: string; label: string }>;
   help?: string;
 };
@@ -106,6 +106,7 @@ const FIELD_LABELS: Record<string, string> = {
   username: '用户名',
   locale: '语言',
   status: '状态',
+  credit_balance: '可用额度',
   slug: '标识',
   name: '角色名',
   subtitle: '副标题',
@@ -155,7 +156,9 @@ const STATUS_OPTIONS = {
     { value: 'archived', label: '已归档' },
   ],
   messages: [
+    { value: 'processing', label: '生成中（暂不展示）' },
     { value: 'complete', label: '正常' },
+    { value: 'failed', label: '发送失败（不展示）' },
     { value: 'flagged', label: '已标记（暂不展示）' },
     { value: 'hidden', label: '已隐藏' },
   ],
@@ -169,6 +172,12 @@ const STATUS_OPTIONS = {
 
 const EDIT_FIELDS: Partial<Record<SectionKey, FieldSpec[]>> = {
   users: [
+    {
+      key: 'credit_balance',
+      label: '可用额度',
+      kind: 'number',
+      help: '填写修改后的总额度（0～10 亿）；保存后会自动写入额度流水。',
+    },
     {
       key: 'status',
       label: '用户状态',
@@ -839,12 +848,19 @@ export function AdminDashboard() {
                     </Select>
                   ) : (
                     <Input
+                      inputMode={
+                        field.kind === 'number' ? 'numeric' : undefined
+                      }
+                      max={field.kind === 'number' ? 1_000_000_000 : undefined}
+                      min={field.kind === 'number' ? 0 : undefined}
                       onChange={(event) =>
                         setDraft((current) => ({
                           ...current,
                           [field.key]: event.target.value,
                         }))
                       }
+                      step={field.kind === 'number' ? 1 : undefined}
+                      type={field.kind === 'number' ? 'number' : 'text'}
                       value={draft[field.key] ?? ''}
                     />
                   )}

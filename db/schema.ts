@@ -16,6 +16,9 @@ export const users = sqliteTable(
     username: text('username'),
     locale: text('locale').notNull().default('zh-CN'),
     status: text('status').notNull().default('active'),
+    creditBalance: integer('credit_balance').notNull().default(0),
+    welcomeCreditGrantedAt: integer('welcome_credit_granted_at'),
+    lastCreditRequestId: text('last_credit_request_id'),
     createdAt: integer('created_at')
       .notNull()
       .default(sql`(unixepoch())`),
@@ -126,6 +129,7 @@ export const usageLedger = sqliteTable(
   },
   (table) => [
     index('usage_ledger_user_created_idx').on(table.userId, table.createdAt),
+    uniqueIndex('usage_ledger_reference_id_unique').on(table.referenceId),
   ],
 );
 

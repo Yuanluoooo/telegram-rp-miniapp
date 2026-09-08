@@ -17,11 +17,12 @@ const TABLES = {
       'username',
       'locale',
       'status',
+      'credit_balance',
       'created_at',
       'updated_at',
     ],
     query: `SELECT id, telegram_user_id, display_name, username, locale, status,
-                   created_at, updated_at, admin_version
+                   credit_balance, created_at, updated_at, admin_version
             FROM users ORDER BY created_at DESC`,
     count: 'SELECT COUNT(*) AS total FROM users',
   },
@@ -175,11 +176,17 @@ type FieldRule = {
   max: number;
   options?: readonly string[];
   jsonStringArray?: boolean;
+  integerRange?: { min: number; max: number };
 };
 
 const EDIT_RULES: Partial<Record<TableKey, Record<string, FieldRule>>> = {
   users: {
     status: { min: 1, max: 20, options: ['active', 'suspended', 'banned'] },
+    credit_balance: {
+      min: 1,
+      max: 10,
+      integerRange: { min: 0, max: 1_000_000_000 },
+    },
   },
   characters: {
     name: { min: 1, max: 80 },
@@ -196,7 +203,11 @@ const EDIT_RULES: Partial<Record<TableKey, Record<string, FieldRule>>> = {
   },
   messages: {
     content: { min: 1, max: 12000 },
-    status: { min: 1, max: 20, options: ['complete', 'flagged', 'hidden'] },
+    status: {
+      min: 1,
+      max: 20,
+      options: ['processing', 'complete', 'failed', 'flagged', 'hidden'],
+    },
   },
   reports: {
     status: {
@@ -269,6 +280,23 @@ function validateChanges(table: TableKey, rawChanges: unknown) {
     }
     if (rule.options && !rule.options.includes(value)) {
       return { error: `字段 ${field} 的值不受支持` } as const;
+    }
+    if (rule.integerRange) {
+      if (!/^(0|[1-9]\d*)$/.test(value)) {
+        return { error: `字段 ${field} 必须是非负整数` } as const;
+      }
+      const integer = Number(value);
+      if (
+        !Number.isSafeInteger(integer) ||
+        integer < rule.integerRange.min ||
+        integer > rule.integerRange.max
+      ) {
+        return {
+          error: `字段 ${field} 需要在 ${rule.integerRange.min}～${rule.integerRange.max} 之间`,
+        } as const;
+      }
+      changes[field] = String(integer);
+      continue;
     }
     if (rule.jsonStringArray) {
       try {
@@ -498,9 +526,11 @@ export async function PATCH(request: Request) {
     if (duplicate) return idempotencyResponse(duplicate, requestFingerprint);
 
     const editableColumns = Object.keys(rules);
+    const supplementalColumns =
+      table === 'users' ? ', welcome_credit_granted_at' : '';
     const before = await db
       .prepare(
-        `SELECT ${editableColumns.join(', ')}, admin_version
+        `SELECT ${editableColumns.join(', ')}, admin_version${supplementalColumns}
          FROM ${table}
          WHERE id = ?1
          LIMIT 1`,
@@ -519,10 +549,16 @@ export async function PATCH(request: Request) {
     const beforeValues = Object.fromEntries(
       editableColumns.map((field) => [field, String(before[field] ?? '')]),
     );
+    const confirmsCurrentBalance =
+      table === 'users' &&
+      before.welcome_credit_granted_at === null &&
+      Object.prototype.hasOwnProperty.call(validated.changes, 'credit_balance');
 
     const effectiveChanges = Object.fromEntries(
       Object.entries(validated.changes).filter(
-        ([field, value]) => beforeValues[field] !== value,
+        ([field, value]) =>
+          beforeValues[field] !== value ||
+          (field === 'credit_balance' && confirmsCurrentBalance),
       ),
     );
     const entries = Object.entries(effectiveChanges);
@@ -536,14 +572,37 @@ export async function PATCH(request: Request) {
     const requestIdIndex = entries.length + 1;
     const recordIdIndex = entries.length + 2;
     const versionIndex = entries.length + 3;
+    const balanceChanged =
+      table === 'users' &&
+      Object.prototype.hasOwnProperty.call(effectiveChanges, 'credit_balance');
+    const creditReference = `admin:${requestId}`;
+    const nextBalance = balanceChanged
+      ? Number(effectiveChanges.credit_balance)
+      : null;
+    const balanceDelta = balanceChanged
+      ? Number(nextBalance) - Number(before.credit_balance)
+      : null;
     assignments.push(
       'admin_version = admin_version + 1',
       `last_admin_request_id = ?${requestIdIndex}`,
     );
+    if (balanceChanged) {
+      assignments.push(
+        'welcome_credit_granted_at = COALESCE(welcome_credit_granted_at, unixepoch())',
+        `last_credit_request_id = 'admin:' || ?${requestIdIndex}`,
+      );
+    }
 
+    const beforeForAudit = { ...beforeValues };
     const after = { ...beforeValues, ...effectiveChanges };
+    if (balanceChanged) {
+      beforeForAudit.welcome_credit_granted = String(
+        before.welcome_credit_granted_at !== null,
+      );
+      after.welcome_credit_granted = 'true';
+    }
     const [beforeAudit, afterAudit] = await Promise.all([
-      auditSnapshot(beforeValues),
+      auditSnapshot(beforeForAudit),
       auditSnapshot(after),
     ]);
     const auditId = crypto.randomUUID();
@@ -554,12 +613,53 @@ export async function PATCH(request: Request) {
          WHERE id = ?${recordIdIndex} AND admin_version = ?${versionIndex}`,
       )
       .bind(
-        ...entries.map(([, value]) => value),
+        ...entries.map(([field, value]) =>
+          field === 'credit_balance' ? Number(value) : value,
+        ),
         requestId,
         recordId,
         expectedVersion,
       );
     const nextVersion = expectedVersion + 1;
+    const ledgerId = crypto.randomUUID();
+    const ledgerStatement = balanceChanged
+      ? db
+          .prepare(
+            `INSERT INTO usage_ledger
+               (id, user_id, type, amount, reference_id, balance_after, created_at)
+             SELECT
+               CASE WHEN EXISTS (
+                 SELECT 1 FROM users
+                 WHERE id = ?6 AND admin_version = ?7
+                   AND last_admin_request_id = ?8
+                   AND last_credit_request_id = ?9
+                   AND credit_balance = ?10
+               ) THEN ?1 END,
+               ?2, 'admin_adjustment', ?3, ?4, ?5, unixepoch()`,
+          )
+          .bind(
+            ledgerId,
+            recordId,
+            balanceDelta,
+            creditReference,
+            nextBalance,
+            recordId,
+            nextVersion,
+            requestId,
+            creditReference,
+            nextBalance,
+          )
+      : null;
+    const auditBalanceGuard = balanceChanged
+      ? `
+               AND credit_balance = ?12
+               AND last_credit_request_id = ?13
+               AND EXISTS (
+                 SELECT 1 FROM usage_ledger
+                 WHERE reference_id = ?13 AND user_id = ?9
+                   AND type = 'admin_adjustment' AND balance_after = ?12
+               )`
+      : '';
     const auditStatement = db
       .prepare(
         `INSERT INTO admin_audit_logs
@@ -569,6 +669,7 @@ export async function PATCH(request: Request) {
            CASE WHEN EXISTS (
              SELECT 1 FROM ${table}
              WHERE id = ?9 AND admin_version = ?10 AND last_admin_request_id = ?11
+             ${auditBalanceGuard}
            ) THEN ?1 END,
            ?2, ?3, ?4, 'update', ?5, ?6, ?7, ?8, unixepoch()`,
       )
@@ -584,14 +685,19 @@ export async function PATCH(request: Request) {
         recordId,
         nextVersion,
         requestId,
+        ...(balanceChanged ? [nextBalance, creditReference] : []),
       );
 
-    const [updateResult, auditResult] = await db.batch([
-      updateStatement,
-      auditStatement,
-    ]);
+    const statements = ledgerStatement
+      ? [updateStatement, ledgerStatement, auditStatement]
+      : [updateStatement, auditStatement];
+    const results = await db.batch(statements);
+    const updateResult = results[0]!;
+    const ledgerResult = ledgerStatement ? results[1] : null;
+    const auditResult = results[results.length - 1]!;
     if (
       Number(updateResult.meta?.changes ?? 0) !== 1 ||
+      (ledgerResult && Number(ledgerResult.meta?.changes ?? 0) !== 1) ||
       Number(auditResult.meta?.changes ?? 0) !== 1
     ) {
       const committed = await findAuditByRequestId(db, requestId);

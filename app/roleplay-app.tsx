@@ -12,7 +12,6 @@ import {
 import Image from 'next/image';
 import {
   ArrowLeft,
-  BookOpen,
   Clock3,
   Compass,
   Database,
@@ -37,6 +36,13 @@ type ChatMessage = {
   role: 'assistant' | 'user';
   content: string;
   time: string;
+};
+
+type QuotaResponse = {
+  balance: number;
+  messageCost: number;
+  remainingMessages: number;
+  status: string;
 };
 
 const initialMessages = (character: PublicCharacterProfile): ChatMessage[] => [
@@ -87,12 +93,48 @@ export function RoleplayApp({
   const [isReplying, setIsReplying] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [viewerLabel, setViewerLabel] = useState('你');
+  const [creditBalance, setCreditBalance] = useState<number | null>(null);
+  const [messageCost, setMessageCost] = useState(1_000);
+  const [accountStatus, setAccountStatus] = useState<string | null>(null);
+  const [quotaError, setQuotaError] = useState('');
+  const [chatError, setChatError] = useState('');
   const bottomRef = useRef<HTMLDivElement>(null);
+  const quotaRequestRef = useRef(0);
 
   const messages = useMemo(
     () => messagesByCharacter[selected.id] ?? initialMessages(selected),
     [messagesByCharacter, selected],
   );
+
+  const loadQuota = useCallback(async () => {
+    const requestSequence = ++quotaRequestRef.current;
+    try {
+      const response = await fetch('/api/quota', {
+        headers: getTelegramHeaders(),
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        if (quotaRequestRef.current === requestSequence) {
+          setQuotaError(body?.error || '暂时无法读取额度');
+        }
+        return;
+      }
+      const quota = (await response.json()) as QuotaResponse;
+      if (quotaRequestRef.current !== requestSequence) return;
+      setCreditBalance(quota.balance);
+      setMessageCost(quota.messageCost);
+      setAccountStatus(quota.status);
+      setQuotaError('');
+    } catch {
+      if (quotaRequestRef.current === requestSequence) {
+        setQuotaError('暂时无法读取额度');
+      }
+    }
+  }, []);
 
   useEffect(() => {
     const telegramWindow = window as Window & {
@@ -122,8 +164,14 @@ export function RoleplayApp({
         .then((response) => setIsAdmin(response.ok))
         .catch(() => setIsAdmin(false));
     }
+    queueMicrotask(() => void loadQuota());
     document.documentElement.classList.add('dark');
-  }, []);
+  }, [loadQuota]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => void loadQuota(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [loadQuota]);
 
   useEffect(() => {
     const telegramWindow = window as Window & {
@@ -154,6 +202,7 @@ export function RoleplayApp({
   }, [messages, isReplying]);
 
   const openChat = useCallback(async (character: PublicCharacterProfile) => {
+    setChatError('');
     setSelected(character);
     setMessagesByCharacter((current) =>
       current[character.id]
@@ -273,6 +322,16 @@ export function RoleplayApp({
     event.preventDefault();
     const content = draft.trim();
     if (!content || isReplying) return;
+    if (accountStatus && accountStatus !== 'active') {
+      setChatError('当前账号已暂停使用');
+      return;
+    }
+    if (creditBalance !== null && creditBalance < messageCost) {
+      setChatError(
+        `额度不足，每条消息需要 ${messageCost.toLocaleString('zh-CN')} 额度`,
+      );
+      return;
+    }
 
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
@@ -282,6 +341,7 @@ export function RoleplayApp({
     };
     setDraft('');
     setIsReplying(true);
+    setChatError('');
     setMessagesByCharacter((current) => ({
       ...current,
       [selected.id]: [
@@ -292,6 +352,7 @@ export function RoleplayApp({
 
     let assistantMessageId = crypto.randomUUID();
     let receivedText = false;
+    let shouldRemoveOptimisticMessage = false;
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -304,9 +365,25 @@ export function RoleplayApp({
           characterId: selected.id,
           conversationId: conversationIds[selected.id],
           content,
+          messageId: userMessage.id,
         }),
       });
-      if (!response.ok || !response.body) throw new Error('chat unavailable');
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          error?: string;
+          balance?: number;
+          messageCost?: number;
+        } | null;
+        if (typeof body?.balance === 'number') {
+          quotaRequestRef.current += 1;
+          setCreditBalance(body.balance);
+        }
+        if (typeof body?.messageCost === 'number')
+          setMessageCost(body.messageCost);
+        shouldRemoveOptimisticMessage = true;
+        throw new Error(body?.error || `发送失败（${response.status}）`);
+      }
+      if (!response.body) throw new Error('没有收到角色回复');
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -327,6 +404,8 @@ export function RoleplayApp({
             conversationId?: string;
             messageId?: string;
             text?: string;
+            balance?: number;
+            messageCost?: number;
           };
           if (event.type === 'meta') {
             if (event.conversationId) {
@@ -336,6 +415,12 @@ export function RoleplayApp({
               }));
             }
             if (event.messageId) assistantMessageId = event.messageId;
+            if (typeof event.balance === 'number') {
+              quotaRequestRef.current += 1;
+              setCreditBalance(event.balance);
+            }
+            if (typeof event.messageCost === 'number')
+              setMessageCost(event.messageCost);
           }
           if (event.type === 'delta' && event.text) {
             if (!receivedText) {
@@ -363,20 +448,20 @@ export function RoleplayApp({
           }
         }
       }
-    } catch {
-      setMessagesByCharacter((current) => ({
-        ...current,
-        [selected.id]: [
-          ...(current[selected.id] ?? []),
-          {
-            id: assistantMessageId,
-            role: 'assistant',
-            content:
-              '风声盖过了刚才的话。信号似乎断了一下，要不要再对我说一次？',
-            time: nowLabel(),
-          },
-        ],
-      }));
+      if (!receivedText) throw new Error('角色没有返回有效内容');
+    } catch (error) {
+      setChatError(
+        error instanceof Error ? error.message : '发送失败，请稍后再试',
+      );
+      if (shouldRemoveOptimisticMessage) {
+        setMessagesByCharacter((current) => ({
+          ...current,
+          [selected.id]: (current[selected.id] ?? []).filter(
+            (message) => message.id !== userMessage.id,
+          ),
+        }));
+      }
+      void loadQuota();
     } finally {
       setIsReplying(false);
     }
@@ -500,14 +585,29 @@ export function RoleplayApp({
 
         <div className="composer-wrap">
           <div className="memory-line">
-            <BookOpen className="h-3 w-3" /> 已记住 3 个关于你的细节
+            <Zap className="h-3 w-3" />{' '}
+            {creditBalance === null
+              ? quotaError || '额度读取中…'
+              : `可用 ${creditBalance.toLocaleString('zh-CN')} · 本条消耗 ${messageCost.toLocaleString('zh-CN')}`}
           </div>
+          {chatError && (
+            <p
+              className="mb-2 rounded-xl border border-red-300/15 bg-red-300/5 px-3 py-2 text-xs leading-5 text-red-100"
+              role="alert"
+            >
+              {chatError}
+            </p>
+          )}
           <form className="composer" onSubmit={submitMessage}>
             <Input
               aria-label="输入聊天内容"
               className="h-12 flex-1 border-0 bg-transparent px-1 text-[15px] text-white shadow-none placeholder:text-white/32 focus-visible:ring-0"
               onChange={(event) => setDraft(event.target.value)}
-              placeholder="说点什么，让故事继续…"
+              placeholder={
+                creditBalance !== null && creditBalance < messageCost
+                  ? '额度不足，暂时无法发送'
+                  : '说点什么，让故事继续…'
+              }
               value={draft}
             />
             <Button
@@ -522,7 +622,12 @@ export function RoleplayApp({
             <Button
               aria-label="发送消息"
               className="send-button rounded-full"
-              disabled={!draft.trim() || isReplying}
+              disabled={
+                !draft.trim() ||
+                isReplying ||
+                (accountStatus !== null && accountStatus !== 'active') ||
+                (creditBalance !== null && creditBalance < messageCost)
+              }
               size="icon-lg"
               type="submit"
             >
@@ -554,27 +659,31 @@ export function RoleplayApp({
         </button>
       </header>
 
-      <section className="usage-card" aria-label="今日免费额度">
+      <section className="usage-card" aria-label="可用额度">
         <div className="usage-icon">
           <Zap className="h-4 w-4" />
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-4">
-            <p className="text-[12px] font-medium text-white/78">
-              今日免费额度
+            <p className="text-[12px] font-medium text-white/78">可用额度</p>
+            <p className="text-[11px] text-white/45">
+              {creditBalance === null
+                ? quotaError || '读取中…'
+                : `还可发送 ${Math.floor(creditBalance / messageCost)} 条`}
             </p>
-            <p className="text-[11px] text-white/45">还可聊 32 轮</p>
           </div>
           <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/8">
-            <div className="h-full w-[68%] rounded-full bg-gradient-to-r from-[#ff9d7a] to-[#ffd08a]" />
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#ff9d7a] to-[#ffd08a] transition-[width]"
+              style={{
+                width: `${Math.min(100, Math.max(0, ((creditBalance ?? 0) / 7_000) * 100))}%`,
+              }}
+            />
           </div>
         </div>
-        <Button
-          className="h-7 rounded-full border-white/10 bg-white/6 px-3 text-[11px] text-white hover:bg-white/12"
-          variant="outline"
-        >
-          获取更多
-        </Button>
+        <span className="rounded-full border border-white/10 bg-white/6 px-3 py-1.5 text-[11px] text-white/72">
+          {creditBalance === null ? '—' : creditBalance.toLocaleString('zh-CN')}
+        </span>
       </section>
 
       <section className="content-section">
@@ -726,7 +835,9 @@ export function RoleplayApp({
             <h2>{view === 'profile' ? '你的故事档案' : '最近的故事'}</h2>
             <p>
               {view === 'profile'
-                ? 'Telegram 登录、余额与长期记忆将在下一阶段接入。'
+                ? creditBalance === null
+                  ? quotaError || '正在读取你的 Telegram 账号与额度。'
+                  : `当前可用 ${creditBalance.toLocaleString('zh-CN')} 额度，每发送一条消息消耗 ${messageCost.toLocaleString('zh-CN')}。`
                 : `和${characters[0].name}的故事还在等待你继续。`}
             </p>
             <div className="mt-6 grid gap-2">

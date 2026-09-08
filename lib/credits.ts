@@ -1,0 +1,413 @@
+import type { Viewer } from '@/lib/telegram-auth';
+
+export const WELCOME_CREDIT = 7_000;
+export const MESSAGE_CREDIT_COST = 1_000;
+const STALE_PROCESSING_SECONDS = 120;
+
+export type CreditAccount = {
+  balance: number;
+  status: string;
+  welcomeCreditGrantedAt: number | null;
+};
+
+function changed(result: D1Result<unknown>) {
+  return Number(result.meta?.changes ?? 0);
+}
+
+async function readCreditAccount(db: D1Database, userId: string) {
+  const row = await db
+    .prepare(
+      `SELECT credit_balance AS balance, status,
+              welcome_credit_granted_at AS welcomeCreditGrantedAt
+       FROM users
+       WHERE id = ?1
+       LIMIT 1`,
+    )
+    .bind(userId)
+    .first<CreditAccount>();
+  return row
+    ? {
+        balance: Number(row.balance),
+        status: row.status,
+        welcomeCreditGrantedAt:
+          row.welcomeCreditGrantedAt === null
+            ? null
+            : Number(row.welcomeCreditGrantedAt),
+      }
+    : null;
+}
+
+export async function ensureUserAccount(db: D1Database, viewer: Viewer) {
+  const now = Math.floor(Date.now() / 1000);
+  const welcomeReference = `welcome:${viewer.id}`;
+  const welcomeLedgerId = crypto.randomUUID();
+  const [upsertResult, grantResult, ledgerResult] = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO users
+           (id, telegram_user_id, display_name, username, locale, status,
+            created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+           display_name = excluded.display_name,
+           username = excluded.username,
+           locale = excluded.locale,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        viewer.id,
+        viewer.telegramUserId ?? null,
+        viewer.displayName,
+        viewer.username ?? null,
+        viewer.locale,
+        now,
+      ),
+    db
+      .prepare(
+        `UPDATE users
+         SET credit_balance = credit_balance + ?1,
+             welcome_credit_granted_at = ?2,
+             last_credit_request_id = ?3,
+             updated_at = ?2,
+             admin_version = admin_version + 1,
+             last_admin_request_id = NULL
+         WHERE id = ?4
+           AND status = 'active'
+           AND welcome_credit_granted_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM usage_ledger WHERE reference_id = ?3
+           )`,
+      )
+      .bind(WELCOME_CREDIT, now, welcomeReference, viewer.id),
+    db
+      .prepare(
+        `INSERT INTO usage_ledger
+           (id, user_id, type, amount, reference_id, balance_after, created_at)
+         SELECT ?1, id, 'welcome_bonus', ?2, ?3, credit_balance, ?4
+         FROM users
+         WHERE id = ?5
+           AND status = 'active'
+           AND welcome_credit_granted_at = ?4
+           AND last_credit_request_id = ?3
+         ON CONFLICT(reference_id) DO NOTHING`,
+      )
+      .bind(welcomeLedgerId, WELCOME_CREDIT, welcomeReference, now, viewer.id),
+  ]);
+
+  if (
+    changed(upsertResult) < 1 ||
+    changed(grantResult) !== changed(ledgerResult)
+  ) {
+    throw new Error('Could not initialize the credit account consistently');
+  }
+
+  const staleMessages = await db
+    .prepare(
+      `SELECT m.id
+       FROM conversations c
+       JOIN messages m ON m.conversation_id = c.id
+       WHERE c.user_id = ?1
+         AND m.role = 'user'
+         AND m.status = 'processing'
+         AND m.created_at <= ?2
+       ORDER BY m.created_at ASC
+       LIMIT 5`,
+    )
+    .bind(viewer.id, now - STALE_PROCESSING_SECONDS)
+    .all<{ id: string }>();
+  for (const message of staleMessages.results) {
+    await refundMessageCharge(db, viewer.id, message.id);
+  }
+
+  const account = await readCreditAccount(db, viewer.id);
+  if (!account) throw new Error('Credit account was not created');
+  return account;
+}
+
+export type ChargeMessageResult =
+  | { ok: true; balance: number }
+  | {
+      ok: false;
+      reason: 'conflict' | 'duplicate' | 'inactive' | 'insufficient';
+      balance: number;
+      status: string;
+    };
+
+export async function chargeAndSaveUserMessage({
+  db,
+  viewer,
+  conversationId,
+  characterId,
+  characterName,
+  messageId,
+  content,
+  isNewConversation,
+}: {
+  db: D1Database;
+  viewer: Viewer;
+  conversationId: string;
+  characterId: string;
+  characterName: string;
+  messageId: string;
+  content: string;
+  isNewConversation: boolean;
+}): Promise<ChargeMessageResult> {
+  const chargeReference = `message_charge:${viewer.id}:${messageId}`;
+  const existingCharge = await db
+    .prepare(
+      `SELECT user_id, type, amount
+       FROM usage_ledger
+       WHERE reference_id = ?1
+       LIMIT 1`,
+    )
+    .bind(chargeReference)
+    .first<{ user_id: string; type: string; amount: number }>();
+  if (
+    existingCharge?.user_id === viewer.id &&
+    existingCharge.type === 'message_charge' &&
+    Number(existingCharge.amount) === -MESSAGE_CREDIT_COST
+  ) {
+    const account = await readCreditAccount(db, viewer.id);
+    return {
+      ok: false,
+      reason: 'duplicate',
+      balance: account?.balance ?? 0,
+      status: account?.status ?? 'missing',
+    };
+  }
+  if (existingCharge) {
+    const account = await readCreditAccount(db, viewer.id);
+    return {
+      ok: false,
+      reason: 'conflict',
+      balance: account?.balance ?? 0,
+      status: account?.status ?? 'missing',
+    };
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const ledgerId = crypto.randomUUID();
+  const conversationGuard = isNewConversation
+    ? `NOT EXISTS (SELECT 1 FROM conversations WHERE id = ?6)`
+    : `EXISTS (
+         SELECT 1 FROM conversations
+         WHERE id = ?6 AND user_id = ?4 AND character_id = ?7
+       )`;
+  const chargeStatement = db
+    .prepare(
+      `UPDATE users
+       SET credit_balance = credit_balance - ?1,
+           last_credit_request_id = ?2,
+           updated_at = ?3,
+           admin_version = admin_version + 1,
+           last_admin_request_id = NULL
+       WHERE id = ?4
+         AND status = 'active'
+         AND credit_balance >= ?1
+         AND NOT EXISTS (
+           SELECT 1 FROM usage_ledger WHERE reference_id = ?2
+         )
+         AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?5)
+         AND ${conversationGuard}`,
+    )
+    .bind(
+      MESSAGE_CREDIT_COST,
+      chargeReference,
+      now,
+      viewer.id,
+      messageId,
+      conversationId,
+      ...(isNewConversation ? [] : [characterId]),
+    );
+  const ledgerStatement = db
+    .prepare(
+      `INSERT INTO usage_ledger
+         (id, user_id, type, amount, reference_id, balance_after, created_at)
+       SELECT ?1, id, 'message_charge', ?2, ?3, credit_balance, ?4
+       FROM users
+       WHERE id = ?5 AND last_credit_request_id = ?3
+       ON CONFLICT(reference_id) DO NOTHING`,
+    )
+    .bind(ledgerId, -MESSAGE_CREDIT_COST, chargeReference, now, viewer.id);
+  const conversationStatement = isNewConversation
+    ? db
+        .prepare(
+          `INSERT INTO conversations
+             (id, user_id, character_id, title, summary, last_message_at, created_at)
+           SELECT ?1, ?2, ?3, ?4, '', ?5, ?5
+           WHERE EXISTS (
+             SELECT 1 FROM usage_ledger
+             WHERE reference_id = ?6 AND user_id = ?2 AND id = ?7
+           )
+           ON CONFLICT(id) DO NOTHING`,
+        )
+        .bind(
+          conversationId,
+          viewer.id,
+          characterId,
+          `与${characterName}的故事`,
+          now,
+          chargeReference,
+          ledgerId,
+        )
+    : db
+        .prepare(
+          `UPDATE conversations
+           SET last_message_at = ?1
+           WHERE id = ?2 AND user_id = ?3 AND character_id = ?4
+             AND EXISTS (
+               SELECT 1 FROM usage_ledger
+               WHERE reference_id = ?5 AND user_id = ?3 AND id = ?6
+             )`,
+        )
+        .bind(
+          now,
+          conversationId,
+          viewer.id,
+          characterId,
+          chargeReference,
+          ledgerId,
+        );
+  const messageStatement = db
+    .prepare(
+      `INSERT INTO messages
+         (id, conversation_id, role, content, status, created_at)
+       SELECT ?1, ?2, 'user', ?3, 'processing', ?4
+       WHERE EXISTS (
+         SELECT 1 FROM usage_ledger
+         WHERE reference_id = ?5 AND user_id = ?6 AND id = ?8
+       )
+       AND EXISTS (
+         SELECT 1 FROM conversations
+         WHERE id = ?2 AND user_id = ?6 AND character_id = ?7
+       )
+       ON CONFLICT(id) DO NOTHING`,
+    )
+    .bind(
+      messageId,
+      conversationId,
+      content,
+      now,
+      chargeReference,
+      viewer.id,
+      characterId,
+      ledgerId,
+    );
+
+  const [chargeResult, ledgerResult, conversationResult, messageResult] =
+    await db.batch([
+      chargeStatement,
+      ledgerStatement,
+      conversationStatement,
+      messageStatement,
+    ]);
+  const account = await readCreditAccount(db, viewer.id);
+  if (!account) throw new Error('Credit account disappeared during charge');
+
+  if (changed(chargeResult) === 1) {
+    if (
+      changed(ledgerResult) !== 1 ||
+      changed(conversationResult) !== 1 ||
+      changed(messageResult) !== 1
+    ) {
+      throw new Error('Message charge was not persisted consistently');
+    }
+    return { ok: true, balance: account.balance };
+  }
+
+  const duplicate = await db
+    .prepare(
+      `SELECT 1 AS found
+       FROM usage_ledger
+       WHERE reference_id = ?1
+         AND user_id = ?2
+         AND type = 'message_charge'
+         AND amount = ?3
+       LIMIT 1`,
+    )
+    .bind(chargeReference, viewer.id, -MESSAGE_CREDIT_COST)
+    .first<{ found: number }>();
+  return {
+    ok: false,
+    reason: duplicate
+      ? 'duplicate'
+      : account.status !== 'active'
+        ? 'inactive'
+        : account.balance < MESSAGE_CREDIT_COST
+          ? 'insufficient'
+          : 'conflict',
+    balance: account.balance,
+    status: account.status,
+  };
+}
+
+export async function refundMessageCharge(
+  db: D1Database,
+  userId: string,
+  messageId: string,
+) {
+  const chargeReference = `message_charge:${userId}:${messageId}`;
+  const refundReference = `message_refund:${userId}:${messageId}`;
+  const refundLedgerId = crypto.randomUUID();
+  const now = Math.floor(Date.now() / 1000);
+  const [refundResult, ledgerResult] = await db.batch([
+    db
+      .prepare(
+        `UPDATE users
+         SET credit_balance = credit_balance + ?1,
+             last_credit_request_id = ?2,
+             updated_at = ?3,
+             admin_version = admin_version + 1,
+             last_admin_request_id = NULL
+         WHERE id = ?4
+           AND EXISTS (
+             SELECT 1 FROM usage_ledger
+             WHERE reference_id = ?5 AND user_id = ?4
+               AND type = 'message_charge' AND amount = ?6
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM usage_ledger WHERE reference_id = ?2
+           )`,
+      )
+      .bind(
+        MESSAGE_CREDIT_COST,
+        refundReference,
+        now,
+        userId,
+        chargeReference,
+        -MESSAGE_CREDIT_COST,
+      ),
+    db
+      .prepare(
+        `INSERT INTO usage_ledger
+           (id, user_id, type, amount, reference_id, balance_after, created_at)
+         SELECT ?1, id, 'message_refund', ?2, ?3, credit_balance, ?4
+         FROM users
+         WHERE id = ?5 AND last_credit_request_id = ?3
+         ON CONFLICT(reference_id) DO NOTHING`,
+      )
+      .bind(refundLedgerId, MESSAGE_CREDIT_COST, refundReference, now, userId),
+    db
+      .prepare(
+        `UPDATE messages
+         SET status = 'failed',
+             admin_version = admin_version + 1,
+             last_admin_request_id = NULL
+         WHERE id = ?1 AND status != 'failed'
+           AND EXISTS (
+             SELECT 1 FROM usage_ledger
+             WHERE reference_id = ?2 AND user_id = ?3
+               AND type = 'message_refund' AND amount = ?4
+           )`,
+      )
+      .bind(messageId, refundReference, userId, MESSAGE_CREDIT_COST),
+  ]);
+
+  if (changed(refundResult) === 1 && changed(ledgerResult) !== 1) {
+    throw new Error('Message refund was not persisted consistently');
+  }
+
+  const account = await readCreditAccount(db, userId);
+  if (!account) throw new Error('Credit account disappeared during refund');
+  return account.balance;
+}
