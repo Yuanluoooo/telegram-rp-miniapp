@@ -41,6 +41,65 @@ export async function listMessages(db: D1Database, conversationId: string) {
   return result.results;
 }
 
+export async function resetCharacterConversations(
+  db: D1Database,
+  userId: string,
+  characterId: string,
+) {
+  const processingGuard = `NOT EXISTS (
+    SELECT 1
+    FROM messages pending_message
+    JOIN conversations pending_conversation
+      ON pending_conversation.id = pending_message.conversation_id
+    WHERE pending_conversation.user_id = ?1
+      AND pending_conversation.character_id = ?2
+      AND pending_message.role = 'user'
+      AND pending_message.status = 'processing'
+  )`;
+  const [pendingResult, messagesResult, conversationsResult] = await db.batch([
+    db
+      .prepare(
+        `SELECT EXISTS (
+           SELECT 1
+           FROM messages pending_message
+           JOIN conversations pending_conversation
+             ON pending_conversation.id = pending_message.conversation_id
+           WHERE pending_conversation.user_id = ?1
+             AND pending_conversation.character_id = ?2
+             AND pending_message.role = 'user'
+             AND pending_message.status = 'processing'
+         ) AS hasProcessing`,
+      )
+      .bind(userId, characterId),
+    db
+      .prepare(
+        `DELETE FROM messages
+         WHERE conversation_id IN (
+           SELECT id FROM conversations
+           WHERE user_id = ?1 AND character_id = ?2
+         )
+         AND ${processingGuard}`,
+      )
+      .bind(userId, characterId),
+    db
+      .prepare(
+        `DELETE FROM conversations
+         WHERE user_id = ?1 AND character_id = ?2
+           AND ${processingGuard}`,
+      )
+      .bind(userId, characterId),
+  ]);
+  const pendingRow = pendingResult.results?.[0] as
+    | { hasProcessing?: number }
+    | undefined;
+
+  return {
+    hasProcessing: Number(pendingRow?.hasProcessing ?? 0) === 1,
+    deletedMessages: Number(messagesResult.meta?.changes ?? 0),
+    deletedConversations: Number(conversationsResult.meta?.changes ?? 0),
+  };
+}
+
 export async function saveAssistantMessage({
   db,
   userId,

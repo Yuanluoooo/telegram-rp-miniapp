@@ -17,7 +17,6 @@ import {
   Database,
   Heart,
   MessageCircle,
-  MoreHorizontal,
   RotateCcw,
   Search,
   Send,
@@ -27,6 +26,16 @@ import {
   Zap,
 } from 'lucide-react';
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
 import {
@@ -55,11 +64,11 @@ type QuotaResponse = {
 
 const rechargePlans = [
   { price: 6, credits: 66_666 },
-  { price: 30, credits: 360_000 },
-  { price: 68, credits: 900_000 },
-  { price: 128, credits: 1_800_000, badge: '热门' },
-  { price: 328, credits: 5_000_000 },
-  { price: 648, credits: 11_000_000, badge: '最划算' },
+  { price: 30, credits: 366_666 },
+  { price: 68, credits: 966_666 },
+  { price: 128, credits: 1_888_888, badge: '热门' },
+  { price: 328, credits: 5_888_888 },
+  { price: 648, credits: 11_888_888, badge: '最划算' },
 ] as const;
 
 type RechargePlan = (typeof rechargePlans)[number];
@@ -117,11 +126,16 @@ export function RoleplayApp({
   const [accountStatus, setAccountStatus] = useState<string | null>(null);
   const [quotaError, setQuotaError] = useState('');
   const [chatError, setChatError] = useState('');
+  const [chatNotice, setChatNotice] = useState('');
   const [rechargeOpen, setRechargeOpen] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetError, setResetError] = useState('');
+  const [isResetting, setIsResetting] = useState(false);
   const [selectedRechargePlan, setSelectedRechargePlan] =
     useState<RechargePlan>(rechargePlans[0]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const quotaRequestRef = useRef(0);
+  const conversationRequestRef = useRef(0);
 
   const messages = useMemo(
     () => messagesByCharacter[selected.id] ?? initialMessages(selected),
@@ -224,27 +238,33 @@ export function RoleplayApp({
     };
     const backButton = telegramWindow.Telegram?.WebApp?.BackButton;
     const handleBack = () => {
+      if (resetOpen) {
+        setResetOpen(false);
+        return;
+      }
       if (rechargeOpen) {
         setRechargeOpen(false);
         return;
       }
       setView('discover');
     };
-    if (view === 'chat' || rechargeOpen) {
+    if (view === 'chat' || rechargeOpen || resetOpen) {
       backButton?.show();
       backButton?.onClick(handleBack);
     } else {
       backButton?.hide();
     }
     return () => backButton?.offClick(handleBack);
-  }, [rechargeOpen, view]);
+  }, [rechargeOpen, resetOpen, view]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isReplying]);
 
   const openChat = useCallback(async (character: PublicCharacterProfile) => {
+    const requestSequence = ++conversationRequestRef.current;
     setChatError('');
+    setChatNotice('');
     setSelected(character);
     setMessagesByCharacter((current) =>
       current[character.id]
@@ -268,11 +288,18 @@ export function RoleplayApp({
           createdAt: number;
         }>;
       };
+      if (requestSequence !== conversationRequestRef.current) return;
       if (data.conversation?.id) {
         setConversationIds((current) => ({
           ...current,
           [character.id]: data.conversation!.id,
         }));
+      } else {
+        setConversationIds((current) => {
+          const next = { ...current };
+          delete next[character.id];
+          return next;
+        });
       }
       const serverMessages = data.messages;
       if (serverMessages) {
@@ -296,6 +323,52 @@ export function RoleplayApp({
       // The first screen remains fully usable when the preview API is unavailable.
     }
   }, []);
+
+  async function resetConversation() {
+    if (isReplying || isResetting) return;
+    const character = selected;
+    setIsResetting(true);
+    setResetError('');
+    setChatError('');
+
+    try {
+      const response = await fetch('/api/conversations', {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getTelegramHeaders(),
+        },
+        body: JSON.stringify({ characterId: character.id }),
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(body?.error || `重置失败（${response.status}）`);
+      }
+
+      conversationRequestRef.current += 1;
+      setConversationIds((current) => {
+        const next = { ...current };
+        delete next[character.id];
+        return next;
+      });
+      setMessagesByCharacter((current) => ({
+        ...current,
+        [character.id]: initialMessages(character),
+      }));
+      setDraft('');
+      setChatNotice(`已清空与${character.name}的历史，对话重新开始`);
+      setResetOpen(false);
+    } catch (error) {
+      setResetError(
+        error instanceof Error ? error.message : '重置失败，请稍后再试',
+      );
+    } finally {
+      setIsResetting(false);
+    }
+  }
 
   useEffect(() => {
     type ToolRegistration = {
@@ -382,6 +455,7 @@ export function RoleplayApp({
       time: nowLabel(),
     };
     setDraft('');
+    setChatNotice('');
     setIsReplying(true);
     setChatError('');
     setMessagesByCharacter((current) => ({
@@ -539,12 +613,18 @@ export function RoleplayApp({
             </p>
           </div>
           <Button
-            aria-label="更多聊天设置"
+            aria-label={`重置与${selected.name}的对话`}
             className="rounded-full text-white/70 hover:bg-white/10"
+            disabled={isReplying || isResetting}
+            onClick={() => {
+              setResetError('');
+              setResetOpen(true);
+            }}
             size="icon-lg"
+            title="重置对话"
             variant="ghost"
           >
-            <MoreHorizontal />
+            <RotateCcw />
           </Button>
         </header>
 
@@ -640,6 +720,11 @@ export function RoleplayApp({
               {chatError}
             </p>
           )}
+          {chatNotice && (
+            <output className="mb-2 rounded-xl border border-emerald-300/15 bg-emerald-300/5 px-3 py-2 text-xs leading-5 text-emerald-100">
+              {chatNotice}
+            </output>
+          )}
           <form className="composer" onSubmit={submitMessage}>
             <Input
               aria-label="输入聊天内容"
@@ -652,15 +737,6 @@ export function RoleplayApp({
               }
               value={draft}
             />
-            <Button
-              aria-label="重新生成"
-              className="rounded-full text-white/45 hover:bg-white/8 hover:text-white"
-              size="icon"
-              type="button"
-              variant="ghost"
-            >
-              <RotateCcw />
-            </Button>
             <Button
               aria-label="发送消息"
               className="send-button rounded-full"
@@ -677,6 +753,38 @@ export function RoleplayApp({
             </Button>
           </form>
         </div>
+
+        <AlertDialog
+          onOpenChange={(open) => {
+            if (!isResetting) setResetOpen(open);
+          }}
+          open={resetOpen}
+        >
+          <AlertDialogContent className="reset-dialog">
+            <AlertDialogHeader>
+              <AlertDialogTitle>重置与{selected.name}的对话？</AlertDialogTitle>
+              <AlertDialogDescription className="reset-dialog-description">
+                这会永久清空你与该角色的全部聊天记录，并从角色的开场重新开始。已经消耗的额度不会退回。
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            {resetError && (
+              <p className="reset-dialog-error" role="alert">
+                {resetError}
+              </p>
+            )}
+            <AlertDialogFooter className="reset-dialog-footer">
+              <AlertDialogCancel disabled={isResetting}>取消</AlertDialogCancel>
+              <AlertDialogAction
+                className="reset-dialog-action"
+                disabled={isResetting || isReplying}
+                onClick={resetConversation}
+                type="button"
+              >
+                {isResetting ? '正在重置…' : '确认重置'}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </main>
     );
   }

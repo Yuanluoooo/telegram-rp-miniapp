@@ -1,0 +1,76 @@
+import { resetCharacterConversations } from '@/lib/chat-store';
+import { getDatabase, getRuntimeConfig } from '@/lib/database';
+import { resolveViewer } from '@/lib/telegram-auth';
+
+type ResetConversationRequest = {
+  characterId?: string;
+};
+
+export async function DELETE(request: Request) {
+  let body: ResetConversationRequest;
+  try {
+    body = (await request.json()) as ResetConversationRequest;
+  } catch {
+    return Response.json({ error: '请求格式不正确' }, { status: 400 });
+  }
+
+  const characterId = body.characterId?.trim();
+  if (!characterId || characterId.length > 120) {
+    return Response.json({ error: '角色不存在' }, { status: 404 });
+  }
+
+  const config = getRuntimeConfig();
+  if (!config.telegramBotToken && process.env.NODE_ENV === 'production') {
+    return Response.json(
+      { error: 'Telegram 登录尚未完成配置' },
+      { status: 503, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const viewer = await resolveViewer(request, config.telegramBotToken);
+  if (!viewer) {
+    return Response.json(
+      { error: 'Telegram 身份校验失败' },
+      { status: 401, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const headers = new Headers({ 'Cache-Control': 'no-store' });
+  if (viewer.setCookie) headers.set('Set-Cookie', viewer.setCookie);
+
+  const db = getDatabase();
+  if (!db) {
+    return Response.json(
+      { error: '数据服务暂时不可用' },
+      { status: 503, headers },
+    );
+  }
+
+  try {
+    const result = await resetCharacterConversations(
+      db,
+      viewer.id,
+      characterId,
+    );
+    if (result.hasProcessing) {
+      return Response.json(
+        { error: '角色正在回复，请等回复结束后再重置' },
+        { status: 409, headers },
+      );
+    }
+
+    return Response.json(
+      {
+        ok: true,
+        deletedMessages: result.deletedMessages,
+        deletedConversations: result.deletedConversations,
+      },
+      { headers },
+    );
+  } catch {
+    return Response.json(
+      { error: '重置对话失败，请稍后重试' },
+      { status: 503, headers },
+    );
+  }
+}
