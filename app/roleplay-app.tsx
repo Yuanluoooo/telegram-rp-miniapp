@@ -150,7 +150,7 @@ export function RoleplayApp({
       };
     };
     const webApp = telegramWindow.Telegram?.WebApp;
-    alert(`TG: ${!!webApp}, initData长度: ${webApp?.initData?.length ?? 0}`);
+   
     webApp?.ready();
     webApp?.expand();
     webApp?.setHeaderColor?.('#0d0f19');
