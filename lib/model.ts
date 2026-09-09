@@ -51,14 +51,10 @@ const recentHistory = history.slice(-24).map((message) => ({
 const result = streamText({
   model: deepseek.chat(config.modelName),
 
+    system: GLOBAL_SYSTEM_PROMPT,
+
   messages: [
-    {
-      role: 'system',
-      content: GLOBAL_SYSTEM_PROMPT,
-    },
-
     ...recentHistory,
-
     {
       role: 'user',
       content: userMessage,
