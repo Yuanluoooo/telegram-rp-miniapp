@@ -1,3 +1,6 @@
+import { createDeepSeek, type DeepSeekChatOptions } from '@ai-sdk/deepseek';
+import { streamText } from 'ai';
+
 import type { CharacterProfile } from '@/lib/characters';
 import type { StoredMessage } from '@/lib/chat-store';
 import { getRuntimeConfig } from '@/lib/database';
@@ -20,10 +23,11 @@ const fallbackReplies: Record<string, string> = {
 
 export async function generateCharacterReply(
   character: CharacterProfile,
-  history: StoredMessage[],
+  _history: StoredMessage[],
   userMessage: string,
 ) {
   const config = getRuntimeConfig();
+
   if (!config.modelApiKey) {
     return {
       content:
@@ -33,44 +37,46 @@ export async function generateCharacterReply(
     };
   }
 
-  const recentHistory = history.slice(-24).map((message) => ({
-    role: message.role,
-    content: message.content,
-  }));
-  const response = await fetch(
-    `${config.modelBaseUrl.replace(/\/$/, '')}/chat/completions`,
-    {
-      method: 'POST',
-      signal: AbortSignal.timeout(45_000),
-      headers: {
-        Authorization: `Bearer ${config.modelApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: config.modelName,
-        messages: [
-           {
-             role: 'system',
-             content: `${GLOBAL_SYSTEM_PROMPT}`,
-            },
-           
-           { role: 'user', content: userMessage },
-          ],
-            thinking: {
-              type: 'enabled',
-            },
-             max_tokens: 38400,
-      }),
-    },
-  );
+  const deepseek = createDeepSeek({
+    apiKey: config.modelApiKey,
+    baseURL: config.modelBaseUrl.replace(/\/$/, ''),
+  });
 
-  if (!response.ok) {
-    throw new Error(`Model provider returned ${response.status}`);
+  const result = streamText({
+    model: deepseek.chat(config.modelName),
+
+    messages: [
+      {
+        role: 'system',
+        content: GLOBAL_SYSTEM_PROMPT,
+      },
+      {
+        role: 'user',
+        content: userMessage,
+      },
+    ],
+
+    maxOutputTokens: 38400,
+
+    providerOptions: {
+      deepseek: {
+        thinking: {
+          type: 'enabled',
+        },
+      } satisfies DeepSeekChatOptions,
+    },
+
+    maxRetries: 0,
+  });
+
+  const content = (await result.text).trim();
+
+  if (!content) {
+    throw new Error('Model provider returned an empty response');
   }
-  const result = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+
+  return {
+    content,
+    model: config.modelName,
   };
-  const content = result.choices?.[0]?.message?.content?.trim();
-  if (!content) throw new Error('Model provider returned an empty response');
-  return { content, model: config.modelName };
 }
