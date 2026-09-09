@@ -115,14 +115,7 @@ const characterArtwork: Record<
   },
 };
 
-const initialMessages = (character: PublicCharacterProfile): ChatMessage[] => [
-  {
-    id: 'welcome',
-    role: 'assistant',
-    content: character.greeting,
-    time: '刚刚',
-  },
-];
+const initialMessages = (_character: PublicCharacterProfile): ChatMessage[] => [];
 
 function nowLabel() {
   return new Intl.DateTimeFormat('zh-CN', {
@@ -192,6 +185,7 @@ export function RoleplayApp({
   >({});
   const [draft, setDraft] = useState('');
   const [isReplying, setIsReplying] = useState(false);
+  const [isLoadingConversation, setIsLoadingConversation] = useState(false);
   const [replyPhase, setReplyPhase] = useState<'connecting' | 'thinking' | 'writing' | 'saving'>('connecting');
   const [replyingCharacterId, setReplyingCharacterId] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
@@ -396,6 +390,7 @@ export function RoleplayApp({
 
   const openChat = useCallback(async (character: PublicCharacterProfile) => {
     const requestSequence = ++conversationRequestRef.current;
+    setIsLoadingConversation(true);
     setChatError('');
     setChatNotice('');
     setSelected(character);
@@ -457,7 +452,9 @@ export function RoleplayApp({
         }));
       }
     } catch {
-      // The first screen remains fully usable when the preview API is unavailable.
+      setChatError('读取会话失败，请重新打开角色');
+    } finally {
+      if (requestSequence === conversationRequestRef.current) setIsLoadingConversation(false);
     }
   }, []);
 
@@ -573,10 +570,10 @@ export function RoleplayApp({
     return () => lifecycle.abort();
   }, [characters, openChat]);
 
-  async function submitMessage(event: SyntheticEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const content = draft.trim();
-    if (!content || isReplying) return;
+  async function submitMessage(event?: SyntheticEvent<HTMLFormElement>, isOpening = false) {
+    event?.preventDefault();
+    const content = isOpening ? '' : draft;
+    if ((!isOpening && !content.trim()) || isReplying || isLoadingConversation) return;
     if (accountStatus && accountStatus !== 'active') {
       setChatError('当前账号已暂停使用');
       return;
@@ -594,7 +591,7 @@ export function RoleplayApp({
       content,
       time: nowLabel(),
     };
-    setDraft('');
+    if (!isOpening) setDraft('');
     setChatNotice('');
     setIsReplying(true);
     setReplyPhase('connecting');
@@ -604,7 +601,7 @@ export function RoleplayApp({
       ...current,
       [selected.id]: [
         ...(current[selected.id] ?? initialMessages(selected)),
-        userMessage,
+        ...(isOpening ? [] : [userMessage]),
       ],
     }));
 
@@ -623,6 +620,7 @@ export function RoleplayApp({
           characterId: selected.id,
           conversationId: conversationIds[selected.id],
           content,
+          mode: isOpening ? 'start' : 'chat',
           messageId: userMessage.id,
         }),
       });
@@ -710,7 +708,7 @@ export function RoleplayApp({
         }));
       }
       if (shouldRemoveOptimisticMessage) {
-        setDraft((current) => current || content);
+        if (!isOpening) setDraft((current) => current || content);
       } else {
         setMessagesByCharacter((current) => ({
           ...current,
@@ -777,8 +775,20 @@ export function RoleplayApp({
         >
           <div className="scene-chip">
             <Sparkles className="h-3.5 w-3.5" />
-            故事开始 · 雨夜重逢
+            与{selected.name}的对话
           </div>
+          {messages.length === 0 && !isReplying && (
+            <div className="mx-auto flex max-w-sm flex-col items-center gap-4 px-4 py-10 text-center">
+              <p className="text-base leading-7 text-white/70">{selected.description}</p>
+              <Button
+                onClick={() => void submitMessage(undefined, true)}
+                disabled={isLoadingConversation || isResetting || (creditBalance !== null && creditBalance < messageCost)}
+              >
+                {isLoadingConversation ? '读取会话中…' : '开始对话'}
+              </Button>
+              <p className="text-sm text-white/50">生成开场消耗 {messageCost.toLocaleString('zh-CN')} 额度</p>
+            </div>
+          )}
           {messages.map((message) => (
             <article
               className={
@@ -867,9 +877,10 @@ export function RoleplayApp({
               {chatNotice}
             </output>
           )}
-          <form className="composer" onSubmit={submitMessage}>
+          <form className="composer" onSubmit={(event) => void submitMessage(event)}>
             <Input
               aria-label="输入聊天内容"
+              disabled={messages.length === 0 || isLoadingConversation}
               className="h-12 flex-1 border-0 bg-transparent px-1 text-[15px] text-white shadow-none placeholder:text-white/32 focus-visible:ring-0"
               onChange={(event) => setDraft(event.target.value)}
               placeholder={
@@ -884,6 +895,8 @@ export function RoleplayApp({
               className="send-button rounded-full"
               disabled={
                 !draft.trim() ||
+                messages.length === 0 ||
+                isLoadingConversation ||
                 isReplying ||
                 (accountStatus !== null && accountStatus !== 'active') ||
                 (creditBalance !== null && creditBalance < messageCost)

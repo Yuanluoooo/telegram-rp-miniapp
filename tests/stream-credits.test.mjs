@@ -82,3 +82,22 @@ test('another user cannot refresh the processing heartbeat', async () => {
     assert.equal(sqlite.prepare('SELECT processing_updated_at FROM messages').get().processing_updated_at, null);
   } finally { sqlite.close(); }
 });
+
+test('starting a character persists the exact card and rejects a competing opening without charging twice', async () => {
+  const { sqlite, db } = createDatabase();
+  const viewer = { id: 'viewer', displayName: 'Visitor', locale: 'zh-CN' };
+  try {
+    await credits.ensureUserAccount(db, viewer);
+    const card = '  Name: Guide\r\nRole: Museum guide.\n';
+    const request = { db, viewer, conversationId: 'new-conversation', characterId: 'museum', characterName: 'Guide',
+      messageId: 'card-message', content: card, isNewConversation: true, messageKind: 'character_card' };
+    assert.equal((await credits.chargeAndSaveUserMessage(request)).balance, 6000);
+    const savedCard = sqlite.prepare('SELECT content, kind FROM messages').get();
+    assert.equal(savedCard.content, card);
+    assert.equal(savedCard.kind, 'character_card');
+    const competing = await credits.chargeAndSaveUserMessage({ ...request, conversationId: 'another-conversation', messageId: 'another-card' });
+    assert.equal(competing.ok, false);
+    assert.equal(competing.balance, 6000);
+    assert.equal(sqlite.prepare('SELECT count(*) AS count FROM messages').get().count, 1);
+  } finally { sqlite.close(); }
+});

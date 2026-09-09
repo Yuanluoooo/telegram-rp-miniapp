@@ -142,6 +142,7 @@ export async function chargeAndSaveUserMessage({
   messageId,
   content,
   isNewConversation,
+  messageKind = 'chat',
 }: {
   db: D1Database;
   viewer: Viewer;
@@ -151,6 +152,7 @@ export async function chargeAndSaveUserMessage({
   messageId: string;
   content: string;
   isNewConversation: boolean;
+  messageKind?: 'chat' | 'character_card';
 }): Promise<ChargeMessageResult> {
   const chargeReference = `message_charge:${viewer.id}:${messageId}`;
   const existingCharge = await db
@@ -208,7 +210,12 @@ export async function chargeAndSaveUserMessage({
            SELECT 1 FROM usage_ledger WHERE reference_id = ?2
          )
          AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?5)
-         AND ${conversationGuard}`,
+         AND ${conversationGuard}
+         AND (?8 != 'character_card' OR NOT EXISTS (
+           SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+           WHERE c.user_id = ?4 AND c.character_id = ?7
+             AND m.status IN ('processing', 'complete')
+         ))`,
     )
     .bind(
       MESSAGE_CREDIT_COST,
@@ -217,7 +224,8 @@ export async function chargeAndSaveUserMessage({
       viewer.id,
       messageId,
       conversationId,
-      ...(isNewConversation ? [] : [characterId]),
+      characterId,
+      messageKind,
     );
   const ledgerStatement = db
     .prepare(
@@ -271,8 +279,8 @@ export async function chargeAndSaveUserMessage({
   const messageStatement = db
     .prepare(
       `INSERT INTO messages
-         (id, conversation_id, role, content, status, created_at)
-       SELECT ?1, ?2, 'user', ?3, 'processing', ?4
+         (id, conversation_id, role, content, status, created_at, kind)
+       SELECT ?1, ?2, 'user', ?3, 'processing', ?4, ?9
        WHERE EXISTS (
          SELECT 1 FROM usage_ledger
          WHERE reference_id = ?5 AND user_id = ?6 AND id = ?8
@@ -292,6 +300,7 @@ export async function chargeAndSaveUserMessage({
       viewer.id,
       characterId,
       ledgerId,
+      messageKind,
     );
 
   const [chargeResult, ledgerResult, conversationResult, messageResult] =

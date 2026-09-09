@@ -3,6 +3,7 @@ export type StoredMessage = {
   role: 'assistant' | 'user';
   content: string;
   createdAt: number;
+  kind?: 'chat' | 'character_card';
 };
 
 export type RecentConversation = {
@@ -108,7 +109,7 @@ export async function listRecentConversations(
 export async function listMessages(db: D1Database, conversationId: string) {
   const result = await db
     .prepare(
-      `SELECT id, role, content, created_at AS createdAt
+      `SELECT id, role, content, kind, created_at AS createdAt
        FROM messages
        WHERE conversation_id = ?1 AND status = 'complete'
        ORDER BY created_at ASC, rowid ASC`,

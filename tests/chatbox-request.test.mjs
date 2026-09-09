@@ -39,6 +39,7 @@ const { sequenceMessages } = loadTs(path.join(root, 'lib/chatbox/message.ts'));
 const now = Date.UTC(2026, 8, 9, 12, 0, 0);
 const fixture = {
   systemPrompt: 'Act as a museum guide. Explain the exhibits clearly.',
+  characterCard: '  Name: Guide\r\nRole: Museum guide.\n',
   greeting: 'Welcome to the museum.\nWhich exhibit interests you?',
   model: 'deepseek-v4-flash',
   history: [],
@@ -49,12 +50,14 @@ const messageText = (message) => typeof message.content === 'string'
   ? message.content
   : message.content.map((part) => part.text).join('');
 
-test('first turn includes the visible greeting as a Chatbox quote, not a hidden assistant turn', () => {
+test('legacy history replays the raw card as user and the displayed greeting as assistant', () => {
   const messages = buildChatboxMessages(fixture);
-  assert.deepEqual(messages.map((message) => message.role), ['system', 'user']);
+  assert.deepEqual(messages.map((message) => message.role), ['system', 'user', 'assistant', 'user']);
   assert.ok(messages[0].content.startsWith(`${fixture.systemPrompt}\n\nAdditional info`));
   assert.match(messages[0].content, /Current model: deepseek-v4-flash/);
-  assert.equal(messageText(messages[1]), `> Welcome to the museum.\n> Which exhibit interests you?\n${fixture.userMessage}`);
+  assert.equal(messageText(messages[1]), fixture.characterCard);
+  assert.equal(messageText(messages[2]), fixture.greeting);
+  assert.equal(messageText(messages[3]), fixture.userMessage);
 });
 
 test('full completed history survives and current input is sent once', () => {
@@ -65,11 +68,11 @@ test('full completed history survives and current input is sent once', () => {
   }));
   const copy = structuredClone(history);
   const messages = buildChatboxMessages({ ...fixture, history, now: now + 120_000 });
-  assert.equal(messages.length, 122);
+  assert.equal(messages.length, 124);
   assert.deepEqual(history, copy);
   assert.equal(messageText(messages.at(-1)), fixture.userMessage);
   for (let index = 0; index < history.length; index++) {
-    assert.ok(messageText(messages[index + 1]).includes(history[index].content));
+    assert.ok(messageText(messages[index + 3]).includes(history[index].content));
   }
 });
 
@@ -113,8 +116,12 @@ test('actual production model function emits the expected DeepSeek request using
       id: 'museum-guide', name: 'Guide', systemPrompt: 'An experienced museum guide.', greeting: fixture.greeting,
     }, [], fixture.userMessage);
     assert.equal(reply.content, 'The map shows the old city.');
-    assert.deepEqual(captured.messages.map((message) => message.role), ['system', 'user']);
-    assert.equal(messageText(captured.messages[1]), `> Welcome to the museum.\n> Which exhibit interests you?\n${fixture.userMessage}`);
+    assert.deepEqual(captured.messages.map((message) => message.role), ['system', 'user', 'assistant', 'user']);
+    assert.equal(messageText(captured.messages[1]), 'An experienced museum guide.');
+    assert.equal(messageText(captured.messages[2]), fixture.greeting);
+    assert.equal(messageText(captured.messages[3]), fixture.userMessage);
+    assert.ok(captured.messages[0].content.startsWith(fixture.systemPrompt + '\n\nAdditional info'));
+    assert.equal(captured.messages[0].content.includes('An experienced museum guide.'), false);
     assert.equal(captured.model, fixture.model);
     assert.equal(captured.stream, true);
     for (const key of ['temperature', 'top_p', 'max_tokens', 'thinking', 'reasoning_effort']) {
@@ -166,8 +173,9 @@ test('differential comparison with the pinned upstream sequencing and prompt inj
     ${promptSource}
   `, (id) => id === 'reference-message' ? reference : reminderReference);
   const messages = [makeMessage('system', fixture.systemPrompt, 0),
-    { ...makeMessage('assistant', fixture.greeting, 1), timestamp: now },
-    { ...makeMessage('user', fixture.userMessage, 2), timestamp: now }];
+    { ...makeMessage('user', fixture.characterCard, 1), timestamp: now },
+    { ...makeMessage('assistant', fixture.greeting, 2), timestamp: now },
+    { ...makeMessage('user', fixture.userMessage, 3), timestamp: now }];
   const metadata = promptReference.buildModelSystemPrompt(fixture.model, '', {
     conversationStartedAt: now, conversationStartUtcOffsetMinutes: 0,
   });
@@ -179,4 +187,30 @@ test('differential comparison with the pinned upstream sequencing and prompt inj
   assert.deepEqual(actual.map((message) => ({ role: message.role, text: messageText(message) })),
     expected.map((message) => ({ role: message.role, text: message.role === 'system'
       ? reference.getMessageText(message) : message.contentParts.map((part) => part.text).join('') })));
+  const openingReference = reference.sequenceMessages(promptReference.injectModelSystemPrompt(
+    fixture.model, messages.slice(0, 2), '', 'system', metadata));
+  const opening = buildChatboxMessages({ ...fixture, isOpening: true });
+  assert.deepEqual(opening.map((message) => ({ role: message.role, text: messageText(message) })),
+    openingReference.map((message) => ({ role: message.role, text: reference.getMessageText(message) })));
+});
+
+test('opening request has only system and the unchanged character card; no canned opening or extra user text', () => {
+  const opening = buildChatboxMessages({ ...fixture, isOpening: true });
+  assert.deepEqual(opening.map((message) => message.role), ['system', 'user']);
+  assert.equal(messageText(opening[1]), fixture.characterCard);
+  assert.equal(JSON.stringify(opening).includes(fixture.greeting), false);
+  assert.equal(JSON.stringify(opening).includes(fixture.userMessage), false);
+});
+
+test('new conversations replay the saved card and generated opening exactly once, even after card edits', () => {
+  const history = [
+    { role: 'user', content: fixture.characterCard, kind: 'character_card', createdAt: now / 1000 },
+    { role: 'assistant', content: 'This opening was generated by the model.', createdAt: now / 1000 + 1 },
+  ];
+  const messages = buildChatboxMessages({ ...fixture, characterCard: 'edited card', history, now: now + 2000 });
+  assert.deepEqual(messages.map((message) => message.role), ['system', 'user', 'assistant', 'user']);
+  assert.equal(messageText(messages[1]), fixture.characterCard);
+  assert.equal(messageText(messages[2]), history[1].content);
+  assert.equal(messageText(messages[3]), fixture.userMessage);
+  assert.equal(JSON.stringify(messages).includes('edited card'), false);
 });

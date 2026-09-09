@@ -47,14 +47,18 @@ test('HTTP route delivers real provider deltas before provider completion and do
       },
       '@/lib/credits': {
         MESSAGE_CREDIT_COST: 1000, ensureUserAccount: async () => ({ status: 'active' }),
-        chargeAndSaveUserMessage: async () => ({ ok: true, balance: 6000 }),
+        chargeAndSaveUserMessage: async (input) => {
+          assert.equal(input.content, character.systemPrompt);
+          assert.equal(input.messageKind, 'character_card');
+          return { ok: true, balance: 6000 };
+        },
         refundMessageCharge: async () => { refunds++; return 7000; }, touchProcessingMessage: async () => {},
       },
       'cloudflare:workers': { waitUntil: (promise) => { lifetime = promise; } },
     };
     const { POST } = loadTs(path.join(root, 'app/api/chat/route.ts'), stubs);
     const response = await POST(new Request('https://app.test/api/chat', { method: 'POST',
-      body: JSON.stringify({ characterId: 'museum', content: 'Describe the map.', messageId: crypto.randomUUID() }),
+      body: JSON.stringify({ characterId: 'museum', mode: 'start', messageId: crypto.randomUUID() }),
     }));
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /text\/event-stream/);

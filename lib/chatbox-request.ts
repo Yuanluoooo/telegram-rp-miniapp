@@ -9,10 +9,13 @@ export type ChatHistoryMessage = {
   role: 'user' | 'assistant';
   content: string;
   createdAt: number;
+  kind?: 'chat' | 'character_card';
 };
 
 export function buildChatboxMessages({
   systemPrompt,
+  characterCard,
+  isOpening = false,
   greeting,
   history,
   userMessage,
@@ -20,6 +23,8 @@ export function buildChatboxMessages({
   now = Date.now(),
 }: {
   systemPrompt: string;
+  characterCard: string;
+  isOpening?: boolean;
   greeting: string;
   history: ChatHistoryMessage[];
   userMessage: string;
@@ -31,14 +36,21 @@ export function buildChatboxMessages({
   const startedAt = history.length
     ? history[0].createdAt * 1000
     : Math.floor(now / 1000) * 1000;
-  const messages: Message[] = [
-    { id: 'system', role: 'system', contentParts: [{ type: 'text', text: systemPrompt }] },
-    {
+  const system: Message = { id: 'system', role: 'system', contentParts: [{ type: 'text', text: systemPrompt }] };
+  const card: Message = { id: 'character-card', role: 'user', timestamp: startedAt,
+    contentParts: [{ type: 'text', text: characterCard }] };
+  // New sessions persist the submitted card and generated opening as real turns.
+  // Old sessions have no card turn; replay their existing configured opening
+  // behind the card, preserving the conversation the user already saw.
+  const legacyPrefix: Message[] = history[0]?.kind === 'character_card' ? [] : [card, {
       id: 'greeting',
       role: 'assistant',
       timestamp: startedAt,
       contentParts: [{ type: 'text', text: greeting }],
-    },
+    }];
+  const messages: Message[] = isOpening ? [system, card] : [
+    system,
+    ...legacyPrefix,
     ...history.map((message, index) => ({
       id: `history-${index}`,
       role: message.role,

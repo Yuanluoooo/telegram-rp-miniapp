@@ -25,6 +25,13 @@ desktop application. Native DeepSeek requests use the same ai 6.0.11 and
 @ai-sdk/deepseek 2.0.50 transport already used upstream, with default thinking
 and no temperature or output limit.
 
+New sessions submit the unmodified character card as their first user turn.
+The opening is generated and stored as an assistant turn; follow-up requests
+replay both. No application-written hierarchy wrapper is inserted. The only
+added runtime instructions come from the vendored Chatbox prompt functions.
+Legacy sessions without a stored card prepend the card and their configured
+opening for compatibility. They cannot retroactively obtain a generated opening.
+
 Run node --test tests/chatbox-request.test.mjs. To compare the vendored helpers
 against an upstream checkout, set CHATBOX_SOURCE_DIR to the pinned checkout.
 These tests mock the provider, use neutral fixtures, and make no paid model calls.

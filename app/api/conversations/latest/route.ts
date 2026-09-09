@@ -54,7 +54,7 @@ export async function GET(request: Request) {
       return Response.json({ conversation: null, messages: [] }, { headers });
     }
     const messages = await listMessages(db, conversation.id);
-    return Response.json({ conversation, messages }, { headers });
+    return Response.json({ conversation, messages: messages.filter((message) => message.kind !== 'character_card') }, { headers });
   } catch {
     return Response.json(
       { error: '读取会话失败，请稍后重试' },

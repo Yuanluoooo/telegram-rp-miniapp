@@ -101,6 +101,7 @@ export const messages = sqliteTable(
     completionTokens: integer('completion_tokens').notNull().default(0),
     status: text('status').notNull().default('complete'),
     processingUpdatedAt: integer('processing_updated_at'),
+    kind: text('kind').notNull().default('chat'),
     createdAt: integer('created_at')
       .notNull()
       .default(sql`(unixepoch())`),

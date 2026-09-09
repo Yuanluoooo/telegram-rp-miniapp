@@ -23,6 +23,7 @@ type ChatRequest = {
   conversationId?: string;
   content?: string;
   messageId?: string;
+  mode?: 'start' | 'chat';
 };
 
 export async function POST(request: Request) {
@@ -34,12 +35,13 @@ export async function POST(request: Request) {
   }
 
   const characterId = body.characterId?.trim();
-  const content = body.content?.trim();
+  const isOpening = body.mode === 'start';
+  const content = typeof body.content === 'string' ? body.content : '';
   const requestedMessageId = body.messageId?.trim();
   if (!characterId || characterId.length > 120) {
     return Response.json({ error: '角色不存在' }, { status: 404 });
   }
-  if (!content || content.length > 4000) {
+  if (!isOpening && (!content.trim() || content.length > 4000)) {
     return Response.json(
       { error: '消息长度需要在 1～4000 字之间' },
       { status: 400 },
@@ -84,6 +86,7 @@ export async function POST(request: Request) {
   }
   if (!character)
     return Response.json({ error: '角色不存在或暂未发布' }, { status: 404 });
+  const modelInput = isOpening ? character.systemPrompt : content;
   let conversationId = body.conversationId;
   let history: StoredMessage[] = [];
   let isNewConversation = false;
@@ -113,6 +116,12 @@ export async function POST(request: Request) {
     );
   }
 
+  if (isOpening && history.length > 0) {
+    return Response.json({ error: '对话已经开始，请重新打开会话继续' }, { status: 409 });
+  }
+  if (!isOpening && history.length === 0) {
+    return Response.json({ error: '请先点击开始对话' }, { status: 409 });
+  }
   if (!conversationId) {
     conversationId = crypto.randomUUID();
     isNewConversation = true;
@@ -128,7 +137,8 @@ export async function POST(request: Request) {
       characterId: character.id,
       characterName: character.name,
       messageId: userMessageId,
-      content,
+      content: modelInput,
+      messageKind: isOpening ? 'character_card' : 'chat',
       isNewConversation,
     });
     if (!charge.ok) {
@@ -179,7 +189,7 @@ export async function POST(request: Request) {
     },
     signal: request.signal,
     generate: (onEvent, signal) =>
-      generateCharacterReply(character, history, content, { onEvent, signal }),
+      generateCharacterReply(character, history, modelInput, { onEvent, signal, isOpening }),
     save: (reply) => saveAssistantMessage({
       db,
       userId: viewer.id,
