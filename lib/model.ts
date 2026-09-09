@@ -23,9 +23,10 @@ const fallbackReplies: Record<string, string> = {
 
 export async function generateCharacterReply(
   character: CharacterProfile,
-  _history: StoredMessage[],
+  history: StoredMessage[],
   userMessage: string,
-) {
+)
+{
   const config = getRuntimeConfig();
 
   if (!config.modelApiKey) {
@@ -42,32 +43,40 @@ export async function generateCharacterReply(
     baseURL: config.modelBaseUrl.replace(/\/$/, ''),
   });
 
-  const result = streamText({
-    model: deepseek.chat(config.modelName),
+const recentHistory = history.slice(-24).map((message) => ({
+  role: message.role as 'user' | 'assistant',
+  content: message.content,
+}));
 
-    messages: [
-      {
-        role: 'system',
-        content: GLOBAL_SYSTEM_PROMPT,
-      },
-      {
-        role: 'user',
-        content: userMessage,
-      },
-    ],
+const result = streamText({
+  model: deepseek.chat(config.modelName),
 
-    maxOutputTokens: 38400,
-
-    providerOptions: {
-      deepseek: {
-        thinking: {
-          type: 'enabled',
-        },
-      } satisfies DeepSeekChatOptions,
+  messages: [
+    {
+      role: 'system',
+      content: GLOBAL_SYSTEM_PROMPT,
     },
 
-    maxRetries: 0,
-  });
+    ...recentHistory,
+
+    {
+      role: 'user',
+      content: userMessage,
+    },
+  ],
+
+  maxOutputTokens: 38400,
+
+  providerOptions: {
+    deepseek: {
+      thinking: {
+        type: 'enabled',
+      },
+    },
+  },
+
+  maxRetries: 0,
+});
 
   const content = (await result.text).trim();
 
