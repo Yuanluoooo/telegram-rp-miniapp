@@ -1,3 +1,5 @@
+import { resolveEmailSession } from '@/lib/email-auth';
+
 export type TelegramUser = {
   id: number;
   first_name: string;
@@ -13,7 +15,7 @@ export type Viewer = {
   username?: string;
   locale: string;
   telegramUserId?: string;
-  setCookie?: string;
+  authMethod: 'telegram' | 'email';
 };
 
 const encoder = new TextEncoder();
@@ -66,26 +68,18 @@ export async function validateTelegramInitData(initData: string, botToken: strin
   const rawUser = params.get('user');
   if (!rawUser) return null;
   try {
-    return JSON.parse(rawUser) as TelegramUser;
+    const user = JSON.parse(rawUser) as TelegramUser;
+    return Number.isSafeInteger(user.id) && user.id > 0 && typeof user.first_name === 'string' ? user : null;
   } catch {
     return null;
   }
 }
 
-function readCookie(request: Request, name: string) {
-  const cookieHeader = request.headers.get('cookie');
-  if (!cookieHeader) return undefined;
-  return cookieHeader
-    .split(';')
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${name}=`))
-    ?.slice(name.length + 1);
-}
-
-export async function resolveViewer(request: Request, botToken?: string): Promise<Viewer | null> {
+async function readVerifiedViewer(request: Request, botToken?: string, db?: D1Database | null): Promise<Viewer | null> {
   const initData = request.headers.get('x-telegram-init-data');
-  if (botToken) {
-    if (!initData) return null;
+  // An invalid Telegram credential must never fall back to a different account.
+  if (initData !== null) {
+    if (!botToken || !initData || initData.length > 16_384) return null;
     const user = await validateTelegramInitData(initData, botToken);
     if (!user) return null;
     return {
@@ -94,17 +88,19 @@ export async function resolveViewer(request: Request, botToken?: string): Promis
       username: user.username,
       locale: user.language_code || 'zh-CN',
       telegramUserId: String(user.id),
+      authMethod: 'telegram',
     };
   }
 
-  const existingSession = readCookie(request, 'muyu_sid');
-  const sessionId = existingSession || crypto.randomUUID();
-  return {
-    id: `demo:${sessionId}`,
-    displayName: '体验用户',
-    locale: 'zh-CN',
-    setCookie: existingSession
-      ? undefined
-      : `muyu_sid=${sessionId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure`,
-  };
+  return db ? resolveEmailSession(db, request) : null;
+}
+
+export async function resolveViewer(request: Request, botToken?: string, db?: D1Database | null): Promise<Viewer | null> {
+  const viewer = await readVerifiedViewer(request, botToken, db);
+  const expectedId = request.headers.get('x-muyu-user-id');
+  // This header never authenticates a user: it fences stale tabs after a cookie
+  // is replaced by another login. Only the already verified identity is trusted.
+  if (!viewer || (expectedId !== null && expectedId !== viewer.id)) return null;
+  if (viewer.authMethod === 'email' && !['GET', 'HEAD', 'OPTIONS'].includes(request.method) && expectedId !== viewer.id) return null;
+  return viewer;
 }

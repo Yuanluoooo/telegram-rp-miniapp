@@ -10,6 +10,9 @@ export function getDatabase(): D1Database | null {
 
 export function getRuntimeConfig() {
   return {
+    resendApiKey: env.RESEND_API_KEY || process.env.RESEND_API_KEY,
+    emailFrom: env.EMAIL_FROM || process.env.EMAIL_FROM,
+    authSecret: env.AUTH_SECRET || process.env.AUTH_SECRET,
     telegramBotToken: env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN,
     adminTelegramUserIds:
       env.ADMIN_TELEGRAM_USER_IDS || process.env.ADMIN_TELEGRAM_USER_IDS,

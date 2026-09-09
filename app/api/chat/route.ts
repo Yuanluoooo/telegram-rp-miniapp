@@ -67,15 +67,9 @@ export async function POST(request: Request) {
   }
 
   const config = getRuntimeConfig();
-  if (!config.telegramBotToken && process.env.NODE_ENV === 'production') {
-    return Response.json(
-      { error: 'Telegram 登录尚未完成配置' },
-      { status: 503 },
-    );
-  }
-  const viewer = await resolveViewer(request, config.telegramBotToken);
+  const viewer = await resolveViewer(request, config.telegramBotToken, getDatabase());
   if (!viewer)
-    return Response.json({ error: 'Telegram 身份校验失败' }, { status: 401 });
+    return Response.json({ error: '登录已失效，请重新登录；TG 用户请从机器人重新打开' }, { status: 401 });
   const db = getDatabase();
   if (!db) {
     return Response.json({ error: '数据服务暂时不可用' }, { status: 503 });
@@ -218,6 +212,5 @@ export async function POST(request: Request) {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'X-Accel-Buffering': 'no',
   });
-  if (viewer.setCookie) headers.set('Set-Cookie', viewer.setCookie);
   return new Response(stream, { headers });
 }

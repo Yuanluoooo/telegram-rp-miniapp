@@ -11,17 +11,10 @@ export async function GET(request: Request) {
   }
 
   const config = getRuntimeConfig();
-  if (!config.telegramBotToken && process.env.NODE_ENV === 'production') {
-    return Response.json(
-      { error: 'Telegram 登录尚未完成配置' },
-      { status: 503, headers: { 'Cache-Control': 'no-store' } },
-    );
-  }
-  const viewer = await resolveViewer(request, config.telegramBotToken);
+  const viewer = await resolveViewer(request, config.telegramBotToken, getDatabase());
   if (!viewer)
-    return Response.json({ error: 'Telegram 身份校验失败' }, { status: 401 });
+    return Response.json({ error: '登录已失效，请重新登录；TG 用户请从机器人重新打开' }, { status: 401 });
   const headers = new Headers({ 'Cache-Control': 'no-store' });
-  if (viewer.setCookie) headers.set('Set-Cookie', viewer.setCookie);
   const db = getDatabase();
   if (!db)
     return Response.json(

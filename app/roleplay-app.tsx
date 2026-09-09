@@ -48,6 +48,7 @@ import {
 import { Input } from '@/components/ui/input';
 import type { PublicCharacterProfile } from '@/lib/characters';
 import { readChatEvents } from '@/lib/chat-events';
+import { getTelegramHeaders, prepareTelegram } from '@/lib/telegram-client';
 import { fetchChatResponse, fetchConversationJson, startConversationPolling } from '@/lib/conversation-recovery';
 
 type ChatMessage = {
@@ -69,6 +70,7 @@ type ConversationPreview = {
 };
 
 type QuotaResponse = {
+  userId: string;
   balance: number;
   messageCost: number;
   remainingMessages: number;
@@ -158,14 +160,6 @@ function conversationTimeLabel(timestamp: number) {
   return `${messageDate.getFullYear()}/${messageDate.getMonth() + 1}/${messageDate.getDate()}`;
 }
 
-function getTelegramHeaders(): Record<string, string> {
-  const telegramWindow = window as Window & {
-    Telegram?: { WebApp?: { initData?: string } };
-  };
-  const initData = telegramWindow.Telegram?.WebApp?.initData;
-  return initData ? { 'X-Telegram-Init-Data': initData } : {};
-}
-
 export function RoleplayApp({
   characters,
 }: {
@@ -193,6 +187,15 @@ export function RoleplayApp({
   const [replyPhase, setReplyPhase] = useState<'connecting' | 'thinking' | 'writing' | 'saving'>('connecting');
   const [replyingCharacterId, setReplyingCharacterId] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [authState, setAuthState] = useState<'loading' | 'guest' | 'email' | 'telegram' | 'error'>('loading');
+  const [authError, setAuthError] = useState('');
+  const [loggingOut, setLoggingOut] = useState(false);
+  const viewerIdRef = useRef<string | null>(null);
+  const authenticated = authState === 'email' || authState === 'telegram';
+  const getAccountHeaders = useCallback(() => ({
+    ...getTelegramHeaders(),
+    ...(viewerIdRef.current ? { 'X-Muyu-User-Id': viewerIdRef.current } : {}),
+  }), []);
   const [viewerLabel, setViewerLabel] = useState('你');
   const [creditBalance, setCreditBalance] = useState<number | null>(null);
   const [messageCost, setMessageCost] = useState(1_000);
@@ -248,11 +251,16 @@ export function RoleplayApp({
     const requestSequence = ++quotaRequestRef.current;
     try {
       const response = await fetch('/api/quota', {
-        headers: getTelegramHeaders(),
+        headers: getAccountHeaders(),
         credentials: 'include',
         cache: 'no-store',
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          // A full navigation clears all in-memory transcripts and pending UI.
+          window.location.replace(getTelegramHeaders()['X-Telegram-Init-Data'] ? '/' : '/login');
+          return;
+        }
         const body = (await response.json().catch(() => null)) as {
           error?: string;
         } | null;
@@ -263,6 +271,10 @@ export function RoleplayApp({
       }
       const quota = (await response.json()) as QuotaResponse;
       if (quotaRequestRef.current !== requestSequence) return;
+      if (viewerIdRef.current && quota.userId !== viewerIdRef.current) {
+        window.location.replace('/');
+        return;
+      }
       setCreditBalance(quota.balance);
       setMessageCost(quota.messageCost);
       setAccountStatus(quota.status);
@@ -272,7 +284,7 @@ export function RoleplayApp({
         setQuotaError('暂时无法读取额度');
       }
     }
-  }, []);
+  }, [getAccountHeaders]);
 
   const loadConversationPreviews = useCallback(async () => {
     const requestSequence = ++conversationListRequestRef.current;
@@ -280,7 +292,7 @@ export function RoleplayApp({
     setConversationListError('');
     try {
       const response = await fetch('/api/conversations', {
-        headers: getTelegramHeaders(),
+        headers: getAccountHeaders(),
         credentials: 'include',
         cache: 'no-store',
       });
@@ -306,40 +318,65 @@ export function RoleplayApp({
       );
       setConversationListStatus('error');
     }
-  }, []);
+  }, [getAccountHeaders]);
 
   useEffect(() => {
-    const telegramWindow = window as Window & {
-      Telegram?: {
-        WebApp?: {
-          initData?: string;
-          ready: () => void;
-          expand: () => void;
-          setHeaderColor?: (color: string) => void;
-          setBackgroundColor?: (color: string) => void;
-          initDataUnsafe?: { user?: { first_name?: string } };
+    let cancelled = false;
+    async function initializeAccount() {
+      try {
+        const webApp = await prepareTelegram();
+        webApp?.ready?.();
+        webApp?.expand?.();
+        webApp?.setHeaderColor?.('#0d0f19');
+        webApp?.setBackgroundColor?.('#080a12');
+        const response = await fetch('/api/auth/session', {
+          headers: getAccountHeaders(), credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15_000),
+        });
+        if (!response.ok) throw new Error('登录服务暂时不可用，请刷新重试');
+        const data = await response.json() as {
+          authenticated: boolean;
+          viewer: { id: string; displayName: string; authMethod: 'email' | 'telegram' } | null;
         };
-      };
-    };
-    const webApp = telegramWindow.Telegram?.WebApp;
-
-    webApp?.ready();
-    webApp?.expand();
-    webApp?.setHeaderColor?.('#0d0f19');
-    webApp?.setBackgroundColor?.('#080a12');
-    const firstName = webApp?.initDataUnsafe?.user?.first_name?.trim();
-    if (firstName) queueMicrotask(() => setViewerLabel(firstName.slice(0, 1)));
-    if (webApp?.initData) {
-      void fetch('/api/admin/session', {
-        headers: { 'X-Telegram-Init-Data': webApp.initData },
-        cache: 'no-store',
-      })
-        .then((response) => setIsAdmin(response.ok))
-        .catch(() => setIsAdmin(false));
+        if (cancelled) return;
+        if (!data.authenticated || !data.viewer) {
+          if (webApp?.initData) throw new Error('Telegram 登录已失效，请关闭小程序后从机器人重新打开');
+          setAuthState('guest');
+          return;
+        }
+        viewerIdRef.current = data.viewer.id;
+        setAuthState(data.viewer.authMethod);
+        setViewerLabel(data.viewer.displayName.slice(0, 1));
+        void loadQuota();
+        if (data.viewer.authMethod === 'telegram') {
+          void fetch('/api/admin/session', { headers: getAccountHeaders(), cache: 'no-store', signal: AbortSignal.timeout(15_000) })
+            .then((adminResponse) => { if (!cancelled) setIsAdmin(adminResponse.ok); })
+            .catch(() => { if (!cancelled) setIsAdmin(false); });
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setAuthState('error');
+          setAuthError(error instanceof Error ? error.message : '登录服务暂时不可用');
+        }
+      }
     }
-    queueMicrotask(() => void loadQuota());
+    void initializeAccount();
     document.documentElement.classList.add('dark');
-  }, [loadQuota]);
+    return () => { cancelled = true; };
+  }, [loadQuota, getAccountHeaders]);
+
+  async function logout() {
+    if (loggingOut || isReplying || isResetting) return;
+    setLoggingOut(true);
+    setAuthError('');
+    try {
+      const response = await fetch('/api/auth/logout', { method: 'POST', headers: getAccountHeaders(), credentials: 'include', signal: AbortSignal.timeout(15_000) });
+      if (!response.ok) throw new Error();
+      window.location.replace('/');
+    } catch {
+      setAuthError('退出失败，请稍后重试');
+      setLoggingOut(false);
+    }
+  }
 
   useEffect(() => {
     const syncTheatreLabel = () => setTheatreLabel(currentTheatreLabel());
@@ -353,13 +390,14 @@ export function RoleplayApp({
   }, []);
 
   useEffect(() => {
-    if (view === 'messages') void loadConversationPreviews();
-  }, [loadConversationPreviews, view]);
+    if (view === 'messages' && authenticated) void loadConversationPreviews();
+  }, [loadConversationPreviews, view, authenticated]);
 
   useEffect(() => {
+    if (!authenticated) return;
     const timer = window.setInterval(() => void loadQuota(), 30_000);
     return () => window.clearInterval(timer);
-  }, [loadQuota]);
+  }, [loadQuota, authenticated]);
 
   useEffect(() => {
     const telegramWindow = window as Window & {
@@ -419,7 +457,7 @@ export function RoleplayApp({
           createdAt: number;
         }>;
       }>(`/api/conversations/latest?characterId=${encodeURIComponent(character.id)}`,
-        { headers: getTelegramHeaders(), credentials: 'include' });
+        { headers: getAccountHeaders(), credentials: 'include' });
       if (requestSequence !== conversationRequestRef.current) return;
       if (!Number.isSafeInteger(data.conversationVersion) || data.conversationVersion < 0 || typeof data.pending !== 'boolean') {
         throw new Error('会话版本不匹配，请重新打开小程序');
@@ -477,9 +515,14 @@ export function RoleplayApp({
       if (conversationFetchRef.current === requestSequence) conversationFetchRef.current = 0;
       if (requestSequence === conversationRequestRef.current) setIsLoadingConversation(false);
     }
-  }, []);
+  }, [getAccountHeaders]);
 
   const openChat = useCallback(async (character: PublicCharacterProfile) => {
+    if (!authenticated) {
+      if (authState === 'guest') window.location.assign('/login');
+      else setView('profile');
+      return;
+    }
     if (actionRef.current?.kind === 'reset') return;
     visibleCharacterRef.current = character.id;
     conversationRequestRef.current += 1;
@@ -493,7 +536,7 @@ export function RoleplayApp({
     });
     // Returning to an active stream must not replace its partial reply with DB history.
     await loadConversation(character);
-  }, [loadConversation]);
+  }, [loadConversation, authenticated, authState]);
 
   useEffect(() => {
     if (view !== 'chat' || (!hasPendingReply && readyToSend) || isReplying || isResetting) return;
@@ -504,7 +547,7 @@ export function RoleplayApp({
       try {
         const state = await fetchConversationJson<{ pending: boolean; recovered: boolean; balance: number }>(
           `/api/conversations/status?characterId=${encodeURIComponent(selected.id)}`,
-          { headers: getTelegramHeaders(), credentials: 'include' },
+          { headers: getAccountHeaders(), credentials: 'include' },
         );
         if (stopped || actionRef.current || sequence !== conversationRequestRef.current) return;
         if (typeof state.pending !== 'boolean') throw new Error('会话状态不匹配，请重新打开小程序');
@@ -520,7 +563,7 @@ export function RoleplayApp({
       }
     });
     return () => { stopped = true; stop(); };
-  }, [view, hasPendingReply, readyToSend, isReplying, isResetting, selected, loadConversation]);
+  }, [view, hasPendingReply, readyToSend, isReplying, isResetting, selected, loadConversation, getAccountHeaders]);
 
   async function resetConversation() {
     if (actionRef.current || isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply) return;
@@ -539,7 +582,7 @@ export function RoleplayApp({
         credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          ...getTelegramHeaders(),
+          ...getAccountHeaders(),
         },
         body: JSON.stringify(target),
       });
@@ -693,7 +736,7 @@ export function RoleplayApp({
         credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          ...getTelegramHeaders(),
+          ...getAccountHeaders(),
         },
         body: JSON.stringify({
           characterId: selected.id,
@@ -1069,7 +1112,7 @@ export function RoleplayApp({
             <p className="text-[12px] font-medium text-white/78">可用额度</p>
             <p className="text-[11px] text-white/45">
               {creditBalance === null
-                ? quotaError || '读取中…'
+                ? authState === 'guest' ? '登录领取 7,000 额度' : authError || quotaError || '读取中…'
                 : `还可发送 ${Math.floor(creditBalance / messageCost)} 条`}
             </p>
           </div>
@@ -1090,10 +1133,10 @@ export function RoleplayApp({
           </span>
           <button
             className="recharge-entry"
-            onClick={() => setRechargeOpen(true)}
+            onClick={() => authenticated ? setRechargeOpen(true) : authState === 'guest' ? window.location.assign('/login') : setView('profile')}
             type="button"
           >
-            充值
+            {authenticated ? '充值' : '登录'}
           </button>
         </div>
       </section>
@@ -1295,13 +1338,15 @@ export function RoleplayApp({
             <h2>{view === 'profile' ? '你的故事档案' : '最近的故事'}</h2>
             <p>
               {view === 'profile'
-                ? creditBalance === null
-                  ? quotaError || '正在读取你的 Telegram 账号与额度。'
+                ? !authenticated
+                  ? authState === 'guest' ? '使用邮箱验证码注册／登录，无需 Telegram 账号。' : authError || '正在验证登录状态…'
+                  : creditBalance === null
+                  ? quotaError || '正在读取你的账号与额度。'
                   : `当前可用 ${creditBalance.toLocaleString('zh-CN')} 额度，每发送一条消息消耗 ${messageCost.toLocaleString('zh-CN')}。`
                 : `和${characters[0].name}的故事还在等待你继续。`}
             </p>
             <div className="mt-6 grid gap-2">
-              {view === 'profile' && (
+              {view === 'profile' && authenticated && (
                 <Button
                   className="h-10 w-full rounded-xl"
                   onClick={() => setRechargeOpen(true)}
@@ -1309,6 +1354,24 @@ export function RoleplayApp({
                 >
                   <WalletCards /> 充值额度
                 </Button>
+              )}
+              {view === 'profile' && authState === 'guest' && (
+                <Button className="h-10 w-full rounded-xl" onClick={() => window.location.assign('/login')}>邮箱注册／登录</Button>
+              )}
+              {view === 'profile' && authState === 'guest' && (
+                <a className="py-2 text-sm text-[#ffbc9b]" href="https://t.me/ahappydog_bot?startapp">在 Telegram 中打开</a>
+              )}
+              {view === 'profile' && authState === 'error' && (
+                <Button className="h-10 w-full rounded-xl" onClick={() => window.location.reload()}>刷新登录状态</Button>
+              )}
+              {view === 'profile' && authState === 'email' && (
+                <>
+                  <p className="text-sm text-white/60">当前使用邮箱账号</p>
+                  <Button className="h-10 w-full rounded-xl" variant="outline" disabled={loggingOut || isReplying || isResetting} onClick={logout}>
+                    {loggingOut ? '退出中…' : '退出登录'}
+                  </Button>
+                  {authError && <p role="alert" className="text-sm text-red-300">{authError}</p>}
+                </>
               )}
               {view === 'profile' && isAdmin && (
                 <Button

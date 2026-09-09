@@ -8,13 +8,14 @@ import { loadTs, root } from './load-ts.mjs';
 
 // A hook/element harness exercises the real handlers without a browser, network,
 // mounting side effects (Telegram, account APIs), or an extra test dependency.
-function harness() {
+function harness({ authState = 'email' } = {}) {
   let cursor = 0;
   const slots = [];
   const react = {
     useState(initial) {
       const index = cursor++;
-      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
+      // Mount effects are intentionally disabled here; set the account gate explicitly.
+      if (!(index in slots)) slots[index] = initial === 'loading' ? authState : typeof initial === 'function' ? initial() : initial;
       return [slots[index], value => { slots[index] = typeof value === 'function' ? value(slots[index]) : value; }];
     },
     useRef(initial) { const index = cursor++; return slots[index] ??= { current: initial }; },
@@ -33,6 +34,7 @@ function harness() {
     if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
     if (specifier === '@/lib/chat-events') return loadTs(path.join(root, 'lib/chat-events.ts'));
     if (specifier === '@/lib/conversation-recovery') return loadTs(path.join(root, 'lib/conversation-recovery.ts'));
+    if (specifier === '@/lib/telegram-client') return { getTelegramHeaders: () => ({}), prepareTelegram: async () => undefined };
     if (specifier === 'next/image') return { default: 'Image' };
     return components;
   }, loaded, loaded.exports);
@@ -53,6 +55,20 @@ async function enter(h) {
   assert.ok(card, 'character card exists'); card.props.onClick(); await tick();
 }
 function input(h) { return h.nodes(h.render()).find(n => n.props?.['aria-label'] === '输入聊天内容'); }
+
+test('guest chat redirects to login; a loading account cannot start a conversation', async () => {
+  const previousWindow = globalThis.window, previousFetch = globalThis.fetch;
+  const locations = [];
+  let calls = 0;
+  globalThis.window = { location: { assign: url => locations.push(url) } };
+  globalThis.fetch = async () => { calls++; throw new Error('guest must not call chat APIs'); };
+  try {
+    const guest = harness({ authState: 'guest' }); await enter(guest);
+    assert.deepEqual(locations, ['/login']); assert.equal(input(guest), undefined);
+    const loading = harness({ authState: 'loading' }); await enter(loading);
+    assert.equal(input(loading), undefined); assert.equal(calls, 0);
+  } finally { globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
+});
 
 test('a network failure restores the draft after reconciliation without automatically resending', async () => {
   const originalFetch = globalThis.fetch, originalWindow = globalThis.window;

@@ -8,22 +8,15 @@ import { resolveViewer } from '@/lib/telegram-auth';
 
 export async function GET(request: Request) {
   const config = getRuntimeConfig();
-  if (!config.telegramBotToken && process.env.NODE_ENV === 'production') {
-    return Response.json(
-      { error: 'Telegram 登录尚未完成配置' },
-      { status: 503, headers: { 'Cache-Control': 'no-store' } },
-    );
-  }
-  const viewer = await resolveViewer(request, config.telegramBotToken);
+  const viewer = await resolveViewer(request, config.telegramBotToken, getDatabase());
   if (!viewer) {
     return Response.json(
-      { error: 'Telegram 身份校验失败' },
+      { error: '登录已失效，请重新登录；TG 用户请从机器人重新打开' },
       { status: 401, headers: { 'Cache-Control': 'no-store' } },
     );
   }
 
   const headers = new Headers({ 'Cache-Control': 'no-store' });
-  if (viewer.setCookie) headers.set('Set-Cookie', viewer.setCookie);
   const db = getDatabase();
   if (!db) {
     return Response.json(
@@ -36,6 +29,7 @@ export async function GET(request: Request) {
     const account = await ensureUserAccount(db, viewer);
     return Response.json(
       {
+        userId: viewer.id,
         balance: account.balance,
         messageCost: MESSAGE_CREDIT_COST,
         remainingMessages: Math.floor(account.balance / MESSAGE_CREDIT_COST),

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { prepareTelegram } from '@/lib/telegram-client';
 import {
   Dialog,
   DialogContent,
@@ -351,47 +352,26 @@ export function AdminDashboard() {
   const [draft, setDraft] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    const telegramWindow = window as Window & {
-      Telegram?: {
-        WebApp?: {
-          initData?: string;
-          ready: () => void;
-          expand: () => void;
-          setHeaderColor?: (color: string) => void;
-          setBackgroundColor?: (color: string) => void;
-          BackButton?: {
-            show: () => void;
-            hide: () => void;
-            onClick: (handler: () => void) => void;
-            offClick: (handler: () => void) => void;
-          };
-        };
-      };
-    };
-    const webApp = telegramWindow.Telegram?.WebApp;
-    webApp?.ready();
-    webApp?.expand();
-    webApp?.setHeaderColor?.('#0b0e17');
-    webApp?.setBackgroundColor?.('#080a12');
+    let cancelled = false;
+    let cleanup: (() => void) | undefined;
     const goBack = () => window.location.assign('/');
-    webApp?.BackButton?.show();
-    webApp?.BackButton?.onClick(goBack);
-
-    const value = webApp?.initData ?? '';
-    queueMicrotask(() => {
-      if (!value) {
-        setGateError(
-          '请从 Telegram 的 @ahappydog_bot 打开小程序，再从「我的」进入后台。',
-        );
-        setLoading(false);
-      } else {
-        setInitData(value);
-      }
+    void prepareTelegram().then((webApp) => {
+      if (cancelled) return;
+      webApp?.ready?.();
+      webApp?.expand?.();
+      webApp?.setHeaderColor?.('#0b0e17');
+      webApp?.setBackgroundColor?.('#080a12');
+      webApp?.BackButton?.show();
+      webApp?.BackButton?.onClick(goBack);
+      cleanup = () => { webApp?.BackButton?.offClick(goBack); webApp?.BackButton?.hide(); };
+      if (!webApp?.initData) throw new Error('请从 Telegram 的 @ahappydog_bot 打开小程序，再从「我的」进入后台。');
+      setInitData(webApp.initData);
+    }).catch((error) => {
+      if (!cancelled) { setGateError(error instanceof Error ? error.message : '登录组件加载失败'); setLoading(false); }
     });
-
     return () => {
-      webApp?.BackButton?.offClick(goBack);
-      webApp?.BackButton?.hide();
+      cancelled = true;
+      cleanup?.();
     };
   }, []);
 
@@ -584,7 +564,7 @@ export function AdminDashboard() {
             </Button>
             <div>
               <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#f0a17e]">
-                幕语控制台
+                慕语控制台
               </p>
               <h1 className="mt-1 font-serif text-2xl sm:text-3xl">数据后台</h1>
             </div>

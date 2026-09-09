@@ -34,6 +34,40 @@ export const users = sqliteTable(
   ],
 );
 
+// Separate login identities preserve the existing tg:<id> business accounts.
+export const emailIdentities = sqliteTable('email_identities', {
+  email: text('email').primaryKey(),
+  userId: text('user_id').notNull().unique(),
+  verifiedAt: integer('verified_at').notNull(),
+});
+
+export const emailChallenges = sqliteTable('email_challenges', {
+  id: text('id').primaryKey(),
+  email: text('email').notNull(),
+  codeHash: text('code_hash').notNull(),
+  createdAt: integer('created_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+  sentAt: integer('sent_at'),
+  attempts: integer('attempts').notNull().default(0),
+  consumedBy: text('consumed_by'),
+}, (table) => [
+  index('email_challenges_email_created_idx').on(table.email, table.createdAt),
+  index('email_challenges_expiry_idx').on(table.expiresAt),
+]);
+
+export const webSessions = sqliteTable('web_sessions', {
+  tokenHash: text('token_hash').primaryKey(),
+  userId: text('user_id').notNull(),
+  createdAt: integer('created_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+}, (table) => [index('web_sessions_expiry_idx').on(table.expiresAt)]);
+
+export const authLimits = sqliteTable('auth_limits', {
+  bucketKey: text('bucket_key').primaryKey(),
+  count: integer('count').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+}, (table) => [index('auth_limits_expiry_idx').on(table.expiresAt)]);
+
 export const characters = sqliteTable(
   'characters',
   {

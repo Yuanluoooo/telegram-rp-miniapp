@@ -1,6 +1,6 @@
-# 幕语 · Telegram AI 角色剧场
+# 慕语 · Telegram AI 角色剧场
 
-一个 Telegram-first 的中文 AI 角色扮演 Mini App 原型。当前版本包含角色大厅、角色详情式卡片、流式聊天、Telegram `initData` 后端验签、匿名预览会话、D1 持久化结构和 OpenAI-compatible 模型适配。
+一个支持 Telegram 小程序与独立网页的中文 AI 角色扮演应用。包含角色大厅、流式聊天、Telegram `initData` 后端验签、Resend 邮箱验证码登录、D1 账号与额度持久化。未登录可以浏览角色，不能创建聊天或领取额度。
 
 ## 本地运行
 
@@ -9,7 +9,7 @@ npm install
 npm run dev
 ```
 
-不配置模型密钥时会使用内置剧情回复，方便直接预览完整交互。
+本地可以预览页面；真实聊天需配置模型密钥。邮箱与 TG 登录都由服务端验证，不提供匿名账号后门。
 
 ## 接入模型
 
@@ -32,13 +32,15 @@ MODEL_NAME=openai/gpt-4.1-mini
 
 ## 数据库
 
+邮箱登录配置及验收步骤见 [docs/email-login.md](docs/email-login.md)。缺少 Resend 发信配置时邮箱登录不会开放，TG 登录不受影响。
+
 数据表由 `db/schema.ts` 定义。修改后运行：
 
 ```bash
 npm run db:generate
 ```
 
-生成的 D1 migration 保存在 `drizzle/`。生产发布由 Sites 应用迁移。
+生成的 D1 migration 保存在 `drizzle/`。当前使用自有 Cloudflare Worker 与 D1；发布前需确认目标数据库并应用尚未执行的迁移，保留已应用迁移不改写。
 
 ## 发布前必做
 
