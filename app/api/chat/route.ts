@@ -10,10 +10,13 @@ import {
   ensureUserAccount,
   MESSAGE_CREDIT_COST,
   refundMessageCharge,
+  touchProcessingMessage,
 } from '@/lib/credits';
 import { getDatabase, getRuntimeConfig } from '@/lib/database';
 import { generateCharacterReply } from '@/lib/model';
 import { resolveViewer } from '@/lib/telegram-auth';
+import { createLiveChatStream } from '@/lib/live-chat-stream';
+import { waitUntil } from 'cloudflare:workers';
 
 type ChatRequest = {
   characterId?: string;
@@ -21,43 +24,6 @@ type ChatRequest = {
   content?: string;
   messageId?: string;
 };
-
-function streamReply(
-  conversationId: string,
-  messageId: string,
-  content: string,
-  balance: number,
-) {
-  const encoder = new TextEncoder();
-  const chunks = content.match(/[\s\S]{1,8}/g) ?? [content];
-  return new ReadableStream({
-    async start(controller) {
-      controller.enqueue(
-        encoder.encode(
-          `data: ${JSON.stringify({
-            type: 'meta',
-            conversationId,
-            messageId,
-            balance,
-            messageCost: MESSAGE_CREDIT_COST,
-          })}\n\n`,
-        ),
-      );
-      for (const chunk of chunks) {
-        controller.enqueue(
-          encoder.encode(
-            `data: ${JSON.stringify({ type: 'delta', text: chunk })}\n\n`,
-          ),
-        );
-        await new Promise((resolve) => setTimeout(resolve, 18));
-      }
-      controller.enqueue(
-        encoder.encode(`data: ${JSON.stringify({ type: 'done' })}\n\n`),
-      );
-      controller.close();
-    },
-  });
-}
 
 export async function POST(request: Request) {
   let body: ChatRequest;
@@ -202,35 +168,19 @@ export async function POST(request: Request) {
     );
   }
 
-  let reply: Awaited<ReturnType<typeof generateCharacterReply>>;
-  try {
-    reply = await generateCharacterReply(character, history, content);
-  } catch {
-    try {
-      const refundedBalance = await refundMessageCharge(
-        db,
-        viewer.id,
-        userMessageId,
-      );
-      return Response.json(
-        {
-          error: '角色暂时没有回应，本次 1,000 额度已退回',
-          balance: refundedBalance,
-          messageCost: MESSAGE_CREDIT_COST,
-        },
-        { status: 502 },
-      );
-    } catch {
-      return Response.json(
-        { error: '角色回复失败，退款状态暂时无法确认，请联系管理员' },
-        { status: 503 },
-      );
-    }
-  }
-
   const assistantMessageId = crypto.randomUUID();
-  try {
-    await saveAssistantMessage({
+  const { stream, completion } = createLiveChatStream({
+    meta: {
+      type: 'meta',
+      conversationId,
+      messageId: assistantMessageId,
+      balance: balanceAfterCharge,
+      messageCost: MESSAGE_CREDIT_COST,
+    },
+    signal: request.signal,
+    generate: (onEvent, signal) =>
+      generateCharacterReply(character, history, content, { onEvent, signal }),
+    save: (reply) => saveAssistantMessage({
       db,
       userId: viewer.id,
       conversationId,
@@ -238,43 +188,17 @@ export async function POST(request: Request) {
       messageId: assistantMessageId,
       content: reply.content,
       model: reply.model,
-    });
-  } catch {
-    try {
-      const refundedBalance = await refundMessageCharge(
-        db,
-        viewer.id,
-        userMessageId,
-      );
-      return Response.json(
-        {
-          error: '回复保存失败，本次 1,000 额度已退回',
-          balance: refundedBalance,
-          messageCost: MESSAGE_CREDIT_COST,
-        },
-        { status: 503 },
-      );
-    } catch {
-      return Response.json(
-        { error: '回复保存失败，退款状态暂时无法确认，请联系管理员' },
-        { status: 503 },
-      );
-    }
-  }
-
+    }),
+    refund: () => refundMessageCharge(db, viewer.id, userMessageId),
+    heartbeat: () => touchProcessingMessage(db, viewer.id, userMessageId),
+  });
+  // Keep save/refund alive if the client closes its response stream.
+  waitUntil(completion);
   const headers = new Headers({
     'Cache-Control': 'no-cache, no-transform',
     'Content-Type': 'text/event-stream; charset=utf-8',
     'X-Accel-Buffering': 'no',
   });
   if (viewer.setCookie) headers.set('Set-Cookie', viewer.setCookie);
-  return new Response(
-    streamReply(
-      conversationId,
-      assistantMessageId,
-      reply.content,
-      balanceAfterCharge,
-    ),
-    { headers },
-  );
+  return new Response(stream, { headers });
 }

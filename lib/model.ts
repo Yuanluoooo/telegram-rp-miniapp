@@ -6,6 +6,7 @@ import type { StoredMessage } from '@/lib/chat-store';
 import { buildChatboxMessages } from '@/lib/chatbox-request';
 import { getRuntimeConfig } from '@/lib/database';
 import { GLOBAL_SYSTEM_PROMPT } from '@/lib/system-prompt';
+import type { ReplyEvent } from '@/lib/live-chat-stream';
 
 const fallbackReplies: Record<string, string> = {
   'lin-lan':
@@ -35,14 +36,17 @@ export async function generateCharacterReply(
   character: CharacterProfile,
   history: StoredMessage[],
   userMessage: string,
+  options: { onEvent?: (event: ReplyEvent) => void; signal?: AbortSignal } = {},
 ) {
   const config = getRuntimeConfig();
 
   if (!config.modelApiKey) {
+    const content = fallbackReplies[character.id] ??
+      `${character.name}望向你，像是认真听懂了刚才那句话。\n\n“我在。接下来，你想让故事往哪里走？”`;
+    options.signal?.throwIfAborted();
+    options.onEvent?.({ type: 'delta', text: content });
     return {
-      content:
-        fallbackReplies[character.id] ??
-        `${character.name}望向你，像是认真听懂了刚才那句话。\n\n“我在。接下来，你想让故事往哪里走？”`,
+      content,
       model: 'demo-story-engine',
     };
   }
@@ -62,12 +66,36 @@ export async function generateCharacterReply(
       model: config.modelName,
     }),
     maxRetries: 0,
+    abortSignal: options.signal,
+    onError: () => undefined,
   });
 
-  const content = (await result.text).trim();
+  let content = '';
+  let finished = false;
+  let phase: 'thinking' | 'writing' | undefined;
+  for await (const part of result.fullStream) {
+    options.signal?.throwIfAborted();
+    if (part.type === 'error') throw new Error('Model stream failed', { cause: part.error });
+    if (part.type === 'abort') throw new Error('Model stream aborted');
+    if ((part.type === 'reasoning-start' || part.type === 'reasoning-delta') && phase !== 'thinking') {
+      phase = 'thinking';
+      options.onEvent?.({ type: 'status', phase });
+    }
+    if (part.type === 'text-delta' && part.text) {
+      if (phase !== 'writing') {
+        phase = 'writing';
+        options.onEvent?.({ type: 'status', phase });
+      }
+      content += part.text;
+      options.onEvent?.({ type: 'delta', text: part.text });
+    }
+    if (part.type === 'finish') {
+      finished = part.finishReason === 'stop' || part.finishReason === 'length';
+    }
+  }
 
-  if (!content) {
-    throw new Error('Model provider returned an empty response');
+  if (!finished || !content.trim()) {
+    throw new Error('Model provider returned an incomplete or empty response');
   }
 
   return {

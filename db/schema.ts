@@ -100,6 +100,7 @@ export const messages = sqliteTable(
     promptTokens: integer('prompt_tokens').notNull().default(0),
     completionTokens: integer('completion_tokens').notNull().default(0),
     status: text('status').notNull().default('complete'),
+    processingUpdatedAt: integer('processing_updated_at'),
     createdAt: integer('created_at')
       .notNull()
       .default(sql`(unixepoch())`),

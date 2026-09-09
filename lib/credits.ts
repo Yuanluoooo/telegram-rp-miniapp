@@ -109,14 +109,14 @@ export async function ensureUserAccount(db: D1Database, viewer: Viewer) {
        WHERE c.user_id = ?1
          AND m.role = 'user'
          AND m.status = 'processing'
-         AND m.created_at <= ?2
+         AND COALESCE(m.processing_updated_at, m.created_at) <= ?2
        ORDER BY m.created_at ASC
        LIMIT 5`,
     )
     .bind(viewer.id, now - STALE_PROCESSING_SECONDS)
     .all<{ id: string }>();
   for (const message of staleMessages.results) {
-    await refundMessageCharge(db, viewer.id, message.id);
+    await refundMessageCharge(db, viewer.id, message.id, now - STALE_PROCESSING_SECONDS);
   }
 
   const account = await readCreditAccount(db, viewer.id);
@@ -345,6 +345,7 @@ export async function refundMessageCharge(
   db: D1Database,
   userId: string,
   messageId: string,
+  staleBefore?: number,
 ) {
   const chargeReference = `message_charge:${userId}:${messageId}`;
   const refundReference = `message_refund:${userId}:${messageId}`;
@@ -367,6 +368,13 @@ export async function refundMessageCharge(
            )
            AND NOT EXISTS (
              SELECT 1 FROM usage_ledger WHERE reference_id = ?2
+           )
+           AND EXISTS (
+             SELECT 1 FROM messages m
+             JOIN conversations c ON c.id = m.conversation_id
+             WHERE m.id = ?7 AND c.user_id = ?4
+               AND m.role = 'user' AND m.status = 'processing'
+               AND (?8 IS NULL OR COALESCE(m.processing_updated_at, m.created_at) <= ?8)
            )`,
       )
       .bind(
@@ -376,6 +384,8 @@ export async function refundMessageCharge(
         userId,
         chargeReference,
         -MESSAGE_CREDIT_COST,
+        messageId,
+        staleBefore ?? null,
       ),
     db
       .prepare(
@@ -409,5 +419,19 @@ export async function refundMessageCharge(
 
   const account = await readCreditAccount(db, userId);
   if (!account) throw new Error('Credit account disappeared during refund');
+  if (staleBefore === undefined) {
+    const confirmed = await db.prepare(
+      'SELECT 1 AS found FROM usage_ledger WHERE reference_id = ?1 AND user_id = ?2',
+    ).bind(refundReference, userId).first<{ found: number }>();
+    if (!confirmed) throw new Error('Refund not confirmed; the message may already be complete');
+  }
   return account.balance;
+}
+
+export async function touchProcessingMessage(db: D1Database, userId: string, messageId: string) {
+  await db.prepare(
+    `UPDATE messages SET processing_updated_at = ?1
+     WHERE id = ?2 AND role = 'user' AND status = 'processing'
+       AND conversation_id IN (SELECT id FROM conversations WHERE user_id = ?3)`,
+  ).bind(Math.floor(Date.now() / 1000), messageId, userId).run();
 }

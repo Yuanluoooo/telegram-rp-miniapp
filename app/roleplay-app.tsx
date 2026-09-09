@@ -47,12 +47,14 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import type { PublicCharacterProfile } from '@/lib/characters';
+import { readChatEvents } from '@/lib/chat-events';
 
 type ChatMessage = {
   id: string;
   role: 'assistant' | 'user';
   content: string;
   time: string;
+  delivery?: 'streaming' | 'complete' | 'unconfirmed';
 };
 
 type AppView = 'discover' | 'recent' | 'messages' | 'profile' | 'chat';
@@ -190,6 +192,8 @@ export function RoleplayApp({
   >({});
   const [draft, setDraft] = useState('');
   const [isReplying, setIsReplying] = useState(false);
+  const [replyPhase, setReplyPhase] = useState<'connecting' | 'thinking' | 'writing' | 'saving'>('connecting');
+  const [replyingCharacterId, setReplyingCharacterId] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [viewerLabel, setViewerLabel] = useState('你');
   const [creditBalance, setCreditBalance] = useState<number | null>(null);
@@ -593,6 +597,8 @@ export function RoleplayApp({
     setDraft('');
     setChatNotice('');
     setIsReplying(true);
+    setReplyPhase('connecting');
+    setReplyingCharacterId(selected.id);
     setChatError('');
     setMessagesByCharacter((current) => ({
       ...current,
@@ -637,67 +643,57 @@ export function RoleplayApp({
       }
       if (!response.body) throw new Error('没有收到角色回复');
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split('\n\n');
-        buffer = blocks.pop() ?? '';
-        for (const block of blocks) {
-          const dataLine = block
-            .split('\n')
-            .find((line) => line.startsWith('data: '));
-          if (!dataLine) continue;
-          const event = JSON.parse(dataLine.slice(6)) as {
-            type: 'meta' | 'delta' | 'done';
-            conversationId?: string;
-            messageId?: string;
-            text?: string;
-            balance?: number;
-            messageCost?: number;
-          };
-          if (event.type === 'meta') {
-            if (event.conversationId) {
-              setConversationIds((current) => ({
-                ...current,
-                [selected.id]: event.conversationId!,
-              }));
-            }
-            if (event.messageId) assistantMessageId = event.messageId;
-            if (typeof event.balance === 'number') {
-              quotaRequestRef.current += 1;
-              setCreditBalance(event.balance);
-            }
-            if (typeof event.messageCost === 'number')
-              setMessageCost(event.messageCost);
+      for await (const event of readChatEvents(response.body)) {
+        if (event.type === 'meta') {
+          setConversationIds((current) => ({ ...current, [selected.id]: event.conversationId }));
+          assistantMessageId = event.messageId;
+          quotaRequestRef.current += 1;
+          setCreditBalance(event.balance);
+          setMessageCost(event.messageCost);
+        }
+        if (event.type === 'status') setReplyPhase(event.phase);
+        if (event.type === 'error') {
+          if (typeof event.balance === 'number') {
+            quotaRequestRef.current += 1;
+            setCreditBalance(event.balance);
           }
-          if (event.type === 'delta' && event.text) {
-            if (!receivedText) {
-              receivedText = true;
-              const firstReply: ChatMessage = {
-                id: assistantMessageId,
-                role: 'assistant',
-                content: event.text,
-                time: nowLabel(),
-              };
-              setMessagesByCharacter((current) => ({
-                ...current,
-                [selected.id]: [...(current[selected.id] ?? []), firstReply],
-              }));
-            } else {
-              setMessagesByCharacter((current) => ({
-                ...current,
-                [selected.id]: (current[selected.id] ?? []).map((message) =>
-                  message.id === assistantMessageId
-                    ? { ...message, content: message.content + event.text }
-                    : message,
-                ),
-              }));
-            }
+          setMessageCost(event.messageCost);
+          shouldRemoveOptimisticMessage = event.refunded;
+          throw new Error(event.error);
+        }
+        if (event.type === 'delta' && event.text) {
+          setReplyPhase('writing');
+          if (!receivedText) {
+            receivedText = true;
+            const firstReply: ChatMessage = {
+              id: assistantMessageId,
+              role: 'assistant',
+              content: event.text,
+              time: nowLabel(),
+              delivery: 'streaming',
+            };
+            setMessagesByCharacter((current) => ({
+              ...current,
+              [selected.id]: [...(current[selected.id] ?? []), firstReply],
+            }));
+          } else {
+            setMessagesByCharacter((current) => ({
+              ...current,
+              [selected.id]: (current[selected.id] ?? []).map((message) =>
+                message.id === assistantMessageId
+                  ? { ...message, content: message.content + event.text }
+                  : message,
+              ),
+            }));
           }
+        }
+        if (event.type === 'done') {
+          setMessagesByCharacter((current) => ({
+            ...current,
+            [selected.id]: (current[selected.id] ?? []).map((message) =>
+              message.id === assistantMessageId ? { ...message, delivery: 'complete' } : message,
+            ),
+          }));
         }
       }
       if (!receivedText) throw new Error('角色没有返回有效内容');
@@ -709,13 +705,24 @@ export function RoleplayApp({
         setMessagesByCharacter((current) => ({
           ...current,
           [selected.id]: (current[selected.id] ?? []).filter(
-            (message) => message.id !== userMessage.id,
+            (message) => message.id !== userMessage.id && message.id !== assistantMessageId,
+          ),
+        }));
+      }
+      if (shouldRemoveOptimisticMessage) {
+        setDraft((current) => current || content);
+      } else {
+        setMessagesByCharacter((current) => ({
+          ...current,
+          [selected.id]: (current[selected.id] ?? []).map((message) =>
+            message.id === assistantMessageId ? { ...message, delivery: 'unconfirmed' } : message,
           ),
         }));
       }
       void loadQuota();
     } finally {
       setIsReplying(false);
+      setReplyingCharacterId(null);
     }
   }
 
@@ -815,11 +822,12 @@ export function RoleplayApp({
                   }
                 >
                   {message.time}
+                  {message.delivery === 'unconfirmed' && ' · 未确认保存'}
                 </p>
               </div>
             </article>
           ))}
-          {isReplying && (
+          {isReplying && replyingCharacterId === selected.id && (
             <div className="message-row">
               <Avatar className="mt-1 h-7 w-7 border border-white/10">
                 <AvatarFallback
@@ -828,14 +836,12 @@ export function RoleplayApp({
                   {selected.monogram}
                 </AvatarFallback>
               </Avatar>
-              <div
-                className="typing-bubble"
-                aria-label={`${selected.name}正在输入`}
-              >
-                <span />
-                <span />
-                <span />
-              </div>
+              <output className="flex items-center gap-2" aria-live="polite">
+                <span className="typing-bubble" aria-hidden="true"><span /><span /><span /></span>
+                <span className="text-sm text-white/60">
+                  {{ connecting: '正在连接…', thinking: '正在思考…', writing: '正在回复…', saving: '正在保存…' }[replyPhase]}
+                </span>
+              </output>
             </div>
           )}
           <div ref={bottomRef} />
