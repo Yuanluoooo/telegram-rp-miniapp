@@ -1,6 +1,5 @@
 import { readConversationSnapshot } from '@/lib/chat-store';
-import { loadCharacter } from '@/lib/characters';
-import { ensureUserAccount } from '@/lib/credits';
+import { readConversationStatus } from '@/lib/conversation-status';
 import { getDatabase, getRuntimeConfig } from '@/lib/database';
 import { resolveViewer } from '@/lib/telegram-auth';
 
@@ -31,15 +30,14 @@ export async function GET(request: Request) {
     );
 
   try {
-    const account = await ensureUserAccount(db, viewer);
+    const account = await readConversationStatus(db, viewer, characterId);
     if (account.status !== 'active') {
       return Response.json(
         { error: '当前账号已暂停使用' },
         { status: 403, headers },
       );
     }
-    const character = await loadCharacter(db, characterId);
-    if (!character) {
+    if (!account.published) {
       return Response.json(
         { error: '角色不存在或暂未发布' },
         { status: 404, headers },
@@ -50,8 +48,9 @@ export async function GET(request: Request) {
       viewer.id,
       characterId,
     );
-    return Response.json(snapshot, { headers });
+    return Response.json({ ...snapshot, balance: account.balance, recovered: account.recovered }, { headers });
   } catch {
+    console.error('conversation_snapshot_failed');
     return Response.json(
       { error: '读取会话失败，请稍后重试' },
       { status: 503, headers },

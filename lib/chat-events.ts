@@ -5,14 +5,21 @@ export type ChatEvent =
   | { type: 'done' }
   | { type: 'error'; error: string; balance?: number; messageCost: number; refunded: boolean };
 
-export async function* readChatEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<ChatEvent> {
+export async function* readChatEvents(body: ReadableStream<Uint8Array>, idleTimeoutMs = 60_000): AsyncGenerator<ChatEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let completed = false;
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      let timer: ReturnType<typeof setTimeout>;
+      let next: ReadableStreamReadResult<Uint8Array>;
+      try {
+        next = await Promise.race([reader.read(), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('连接中断，超过一分钟未收到数据，请刷新会话确认保存状态')), idleTimeoutMs);
+        })]);
+      } finally { clearTimeout(timer!); }
+      const { value, done } = next;
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       buffer = buffer.replace(/\r\n/g, '\n');
       let separator: number;
@@ -33,7 +40,8 @@ export async function* readChatEvents(body: ReadableStream<Uint8Array>): AsyncGe
     }
     if (!completed) throw new Error('连接中断，回复尚未确认保存，请重新打开会话查看');
   } finally {
-    await reader.cancel().catch(() => undefined);
+    // WebView cancellation can also hang. Reconciliation must not await it.
+    void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }

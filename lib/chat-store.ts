@@ -5,6 +5,7 @@ export type StoredMessage = {
   id: string;
   role: 'assistant' | 'user';
   content: string;
+  reasoning?: string | null;
   createdAt: number;
   kind?: 'chat' | 'character_card';
 };
@@ -112,7 +113,7 @@ export async function listRecentConversations(
 export async function listMessages(db: D1Database, conversationId: string) {
   const result = await db
     .prepare(
-      `SELECT id, role, content, kind, created_at AS createdAt
+      `SELECT id, role, content, reasoning, kind, created_at AS createdAt
        FROM messages
        WHERE conversation_id = ?1 AND status = 'complete'
        ORDER BY created_at ASC, rowid ASC`,
@@ -229,6 +230,7 @@ export async function saveAssistantMessage({
   messageId,
   content,
   model,
+  reasoning,
 }: {
   db: D1Database;
   userId: string;
@@ -237,6 +239,7 @@ export async function saveAssistantMessage({
   messageId: string;
   content: string;
   model: string;
+  reasoning?: string;
 }) {
   const now = Math.floor(Date.now() / 1000);
   const refundReference = `message_refund:${userId}:${userMessageId}`;
@@ -257,8 +260,8 @@ export async function saveAssistantMessage({
     db
       .prepare(
         `INSERT INTO messages
-           (id, conversation_id, role, content, model, status, created_at)
-         SELECT ?1, ?2, 'assistant', ?3, ?4, 'complete', ?5
+           (id, conversation_id, role, content, model, status, created_at, reasoning)
+         SELECT ?1, ?2, 'assistant', ?3, ?4, 'complete', ?5, ?8
          WHERE EXISTS (
            SELECT 1 FROM messages
            WHERE id = ?6 AND conversation_id = ?2
@@ -276,6 +279,7 @@ export async function saveAssistantMessage({
         now,
         userMessageId,
         refundReference,
+        reasoning ?? null,
       ),
     db
       .prepare(

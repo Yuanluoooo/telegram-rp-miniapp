@@ -52,8 +52,8 @@ export function formatTimestampWithZone(timestamp: number, utcOffsetMinutes?: nu
 }
 
 /** Reminder body for a time `<system-reminder>` (always the device's live timezone). */
-export function buildCurrentTimeReminderText(now: number = Date.now()): string {
-  return `Current date and time: ${formatTimestampWithZone(now)}`
+export function buildCurrentTimeReminderText(now: number = Date.now(), utcOffsetMinutes?: number): string {
+  return `Current date and time: ${formatTimestampWithZone(now, utcOffsetMinutes)}`
 }
 
 /**
@@ -73,18 +73,19 @@ export interface InsertTimeGapRemindersOptions {
   anchorTimestamp?: number
   now?: number
   minGapMs?: number
+  utcOffsetMinutes?: number
 }
 
 function isTimestamped(value: number | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
 }
 
-function timeReminderMessage(timestamp: number): Message {
+function timeReminderMessage(timestamp: number, utcOffsetMinutes?: number): Message {
   return {
     id: `time-gap-reminder-${timestamp}`,
     role: 'user',
     timestamp,
-    contentParts: [{ type: 'text', text: wrapInSystemReminder(buildCurrentTimeReminderText(timestamp)) }],
+    contentParts: [{ type: 'text', text: wrapInSystemReminder(buildCurrentTimeReminderText(timestamp, utcOffsetMinutes)) }],
   }
 }
 
@@ -117,7 +118,7 @@ export function insertTimeGapReminders(messages: Message[], options?: InsertTime
     const ts = message.timestamp
     if (!isTimestamped(ts)) continue
     if (message.role === 'user' && lastSeenTs !== undefined && ts - lastSeenTs >= minGapMs) {
-      result.push(timeReminderMessage(ts))
+      result.push(timeReminderMessage(ts, options?.utcOffsetMinutes))
     }
     // Monotonic: a compaction summary or out-of-order timestamp never walks the
     // clock backwards (which could double-fire reminders on ordinary gaps).
@@ -125,7 +126,7 @@ export function insertTimeGapReminders(messages: Message[], options?: InsertTime
   }
 
   if (lastSeenTs !== undefined && now - lastSeenTs >= minGapMs) {
-    result.push(timeReminderMessage(now))
+    result.push(timeReminderMessage(now, options?.utcOffsetMinutes))
   }
 
   return result

@@ -87,8 +87,31 @@ test('HTTP route delivers real provider deltas before provider completion and do
     assert.equal((await events.next()).done, true);
     await lifetime;
     assert.equal(saved.content, '第一段，第二段。');
+    assert.equal(saved.reasoning, 'Compare the exhibits.');
     assert.equal(refunds, 0);
   } finally { saveGate.resolve(); globalThis.fetch = originalFetch; }
+});
+
+test('idle provider expires and refunds even when it ignores cancellation', { timeout: 3000 }, async () => {
+  let refunds = 0;
+  const result = createLiveChatStream({ meta, heartbeatMs: 5, idleTimeoutMs: 20,
+    generate: () => new Promise(() => {}),
+    save: async () => assert.fail('idle reply cannot save'),
+    refund: async () => { refunds++; return 7000; },
+  });
+  assert.equal((await collect(result.stream)).at(-1).refunded, true);
+  await result.completion;
+  assert.equal(refunds, 1);
+});
+
+test('reasoning progress keeps a live model alive but cannot bypass total deadline', { timeout: 3000 }, async () => {
+  let interval;
+  const result = createLiveChatStream({ meta, heartbeatMs: 5, idleTimeoutMs: 25, generationTimeoutMs: 75,
+    generate: (_emit, _signal, progress) => new Promise(() => { interval = setInterval(() => progress(), 5); }),
+    save: async () => assert.fail('deadline cannot save'), refund: async () => 7000,
+  });
+  try { assert.equal((await collect(result.stream)).at(-1).refunded, true); await result.completion; }
+  finally { clearInterval(interval); }
 });
 
 test('mid-stream failure refunds once, emits error, and never saves a partial reply', async () => {
@@ -106,6 +129,21 @@ test('mid-stream failure refunds once, emits error, and never saves a partial re
   assert.equal(refunds, 1);
   assert.equal(saves, 0);
   assert.equal(events.some((event) => event.type === 'done'), false);
+});
+
+test('a hung refund returns an uncertain error and closes instead of blocking recovery', { timeout: 1000 }, async () => {
+  const result = createLiveChatStream({ meta, refundTimeoutMs: 10,
+    generate: async () => { throw new Error('disconnected'); },
+    save: async () => assert.fail('cannot save'), refund: () => new Promise(() => {}),
+  });
+  const events = await collect(result.stream);
+  assert.equal(events.at(-1).refunded, false);
+  await result.completion;
+});
+
+test('a hung stream and hung cancellation cannot block client reconciliation', { timeout: 1000 }, async () => {
+  const body = new ReadableStream({ cancel: () => new Promise(() => {}) });
+  await assert.rejects(async () => { for await (const _event of readChatEvents(body, 10)) {} }, /连接中断/);
 });
 
 test('persistence failure and uncertain refunds are not reported as success', async () => {

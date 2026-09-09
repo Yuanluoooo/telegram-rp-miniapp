@@ -109,6 +109,7 @@ export const messages = sqliteTable(
     conversationId: text('conversation_id').notNull(),
     role: text('role').notNull(),
     content: text('content').notNull(),
+    reasoning: text('reasoning'),
     model: text('model'),
     promptTokens: integer('prompt_tokens').notNull().default(0),
     completionTokens: integer('completion_tokens').notNull().default(0),

@@ -25,6 +25,7 @@ type ChatRequest = {
   messageId?: string;
   mode?: 'start' | 'chat';
   conversationVersion?: number;
+  utcOffsetMinutes?: number;
 };
 
 export async function POST(request: Request) {
@@ -40,6 +41,7 @@ export async function POST(request: Request) {
   const content = typeof body.content === 'string' ? body.content : '';
   const requestedMessageId = typeof body.messageId === 'string' ? body.messageId.trim() : '';
   const requestedConversationId = body.conversationId ?? null;
+  const utcOffsetMinutes = Number.isInteger(body.utcOffsetMinutes) && Math.abs(body.utcOffsetMinutes!) <= 14 * 60 ? body.utcOffsetMinutes! : 0;
   if (!isConversationVersion(body.conversationVersion)) {
     return Response.json({ code: 'CONVERSATION_EXPIRED', error: '会话状态已更新，请重新打开角色后再发送' }, { status: 409 });
   }
@@ -190,11 +192,11 @@ export async function POST(request: Request) {
       messageCost: MESSAGE_CREDIT_COST,
     },
     signal: request.signal,
-    generate: async (onEvent, signal) => {
+    generate: async (onEvent, signal, onProgress) => {
       // The charge claims the single in-flight turn. Re-read after that claim so
       // an earlier reply finishing during validation cannot leave stale history.
       const history = await listMessages(db, conversationId);
-      return generateCharacterReply(character, history, modelInput, { onEvent, signal, isOpening });
+      return generateCharacterReply(character, history, modelInput, { onEvent, signal, isOpening, onProgress, utcOffsetMinutes });
     },
     save: (reply) => saveAssistantMessage({
       db,
@@ -204,6 +206,7 @@ export async function POST(request: Request) {
       messageId: assistantMessageId,
       content: reply.content,
       model: reply.model,
+      reasoning: reply.reasoning,
     }),
     refund: () => refundMessageCharge(db, viewer.id, userMessageId),
     heartbeat: () => touchProcessingMessage(db, viewer.id, userMessageId),

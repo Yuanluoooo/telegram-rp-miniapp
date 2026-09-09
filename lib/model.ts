@@ -12,7 +12,7 @@ export async function generateCharacterReply(
   character: CharacterProfile,
   history: StoredMessage[],
   userMessage: string,
-  options: { onEvent?: (event: ReplyEvent) => void; signal?: AbortSignal; isOpening?: boolean } = {},
+  options: { onEvent?: (event: ReplyEvent) => void; onProgress?: () => void; signal?: AbortSignal; isOpening?: boolean; utcOffsetMinutes?: number } = {},
 ) {
   const config = getRuntimeConfig();
 
@@ -33,6 +33,7 @@ export async function generateCharacterReply(
       history,
       userMessage,
       model: config.modelName,
+      utcOffsetMinutes: options.utcOffsetMinutes,
     }),
     maxRetries: 0,
     abortSignal: options.signal,
@@ -40,17 +41,23 @@ export async function generateCharacterReply(
   });
 
   let content = '';
+  let reasoning = '';
   let finished = false;
   let phase: 'thinking' | 'writing' | undefined;
   for await (const part of result.fullStream) {
     options.signal?.throwIfAborted();
     if (part.type === 'error') throw new Error('Model stream failed', { cause: part.error });
     if (part.type === 'abort') throw new Error('Model stream aborted');
+    if (part.type === 'reasoning-delta' && part.text) {
+      reasoning += part.text;
+      options.onProgress?.();
+    }
     if ((part.type === 'reasoning-start' || part.type === 'reasoning-delta') && phase !== 'thinking') {
       phase = 'thinking';
       options.onEvent?.({ type: 'status', phase });
     }
     if (part.type === 'text-delta' && part.text) {
+      options.onProgress?.();
       if (phase !== 'writing') {
         phase = 'writing';
         options.onEvent?.({ type: 'status', phase });
@@ -69,6 +76,7 @@ export async function generateCharacterReply(
 
   return {
     content,
+    reasoning,
     model: config.modelName,
   };
 }

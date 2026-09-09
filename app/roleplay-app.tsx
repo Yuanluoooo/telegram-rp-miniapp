@@ -48,6 +48,7 @@ import {
 import { Input } from '@/components/ui/input';
 import type { PublicCharacterProfile } from '@/lib/characters';
 import { readChatEvents } from '@/lib/chat-events';
+import { fetchChatResponse, fetchConversationJson, startConversationPolling } from '@/lib/conversation-recovery';
 
 type ChatMessage = {
   id: string;
@@ -215,6 +216,7 @@ export function RoleplayApp({
   const bottomRef = useRef<HTMLDivElement>(null);
   const quotaRequestRef = useRef(0);
   const conversationRequestRef = useRef(0);
+  const conversationFetchRef = useRef(0);
   const conversationListRequestRef = useRef(0);
   const chatReturnViewRef = useRef<'discover' | 'messages'>('discover');
   const actionRef = useRef<{ kind: 'send' | 'reset'; characterId: string } | null>(null);
@@ -400,17 +402,15 @@ export function RoleplayApp({
   const loadConversation = useCallback(async (character: PublicCharacterProfile) => {
     if (actionRef.current?.characterId === character.id || visibleCharacterRef.current !== character.id) return;
     const requestSequence = ++conversationRequestRef.current;
+    conversationFetchRef.current = requestSequence;
     setIsLoadingConversation(true);
 
     try {
-      const response = await fetch(
-        `/api/conversations/latest?characterId=${encodeURIComponent(character.id)}`,
-        { headers: getTelegramHeaders(), credentials: 'include' },
-      );
-      if (!response.ok) throw new Error('读取会话失败，请点击刷新会话重试');
-      const data = (await response.json()) as {
+      const data = await fetchConversationJson<{
         conversationVersion: number;
         pending: boolean;
+        balance?: number;
+        recovered?: boolean;
         conversation?: { id: string } | null;
         messages?: Array<{
           id: string;
@@ -418,7 +418,8 @@ export function RoleplayApp({
           content: string;
           createdAt: number;
         }>;
-      };
+      }>(`/api/conversations/latest?characterId=${encodeURIComponent(character.id)}`,
+        { headers: getTelegramHeaders(), credentials: 'include' });
       if (requestSequence !== conversationRequestRef.current) return;
       if (!Number.isSafeInteger(data.conversationVersion) || data.conversationVersion < 0 || typeof data.pending !== 'boolean') {
         throw new Error('会话版本不匹配，请重新打开小程序');
@@ -426,6 +427,9 @@ export function RoleplayApp({
       setConversationVersions((current) => ({ ...current, [character.id]: data.conversationVersion }));
       setPendingByCharacter((current) => ({ ...current, [character.id]: data.pending }));
       setConversationReady((current) => ({ ...current, [character.id]: true }));
+      setChatError('');
+      if (typeof data.balance === 'number') setCreditBalance(data.balance);
+      if (data.recovered) setChatNotice('上次回复已超时，额度已退回，可以重新发送。');
       const recovery = recoveryDraftRef.current[character.id];
       if (recovery) {
         if (data.messages?.some((message) => message.id === recovery.id)) {
@@ -470,6 +474,7 @@ export function RoleplayApp({
       setConversationReady((current) => ({ ...current, [character.id]: false }));
       setChatError(error instanceof Error ? error.message : '读取会话失败，请刷新会话');
     } finally {
+      if (conversationFetchRef.current === requestSequence) conversationFetchRef.current = 0;
       if (requestSequence === conversationRequestRef.current) setIsLoadingConversation(false);
     }
   }, []);
@@ -491,16 +496,31 @@ export function RoleplayApp({
   }, [loadConversation]);
 
   useEffect(() => {
-    if (view !== 'chat' || !hasPendingReply || isReplying || isResetting) return;
+    if (view !== 'chat' || (!hasPendingReply && readyToSend) || isReplying || isResetting) return;
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
-      await loadConversation(selected);
-      if (!stopped) timer = setTimeout(() => void refresh(), 10_000);
-    };
-    timer = setTimeout(() => void refresh(), 10_000);
-    return () => { stopped = true; clearTimeout(timer); };
-  }, [view, hasPendingReply, isReplying, isResetting, selected, loadConversation]);
+    const stop = startConversationPolling(async () => {
+      if (actionRef.current || conversationFetchRef.current || visibleCharacterRef.current !== selected.id) return;
+      const sequence = conversationRequestRef.current;
+      try {
+        const state = await fetchConversationJson<{ pending: boolean; recovered: boolean; balance: number }>(
+          `/api/conversations/status?characterId=${encodeURIComponent(selected.id)}`,
+          { headers: getTelegramHeaders(), credentials: 'include' },
+        );
+        if (stopped || actionRef.current || sequence !== conversationRequestRef.current) return;
+        if (typeof state.pending !== 'boolean') throw new Error('会话状态不匹配，请重新打开小程序');
+        setPendingByCharacter((current) => ({ ...current, [selected.id]: state.pending }));
+        setCreditBalance(state.balance);
+        setChatError('');
+        if (state.recovered) setChatNotice('上次回复已超时，额度已退回，可以重新发送。');
+        // Keep sending disabled until the full, versioned transcript arrives.
+        if (!state.pending || !readyToSend) await loadConversation(selected);
+      } catch (error) {
+        if (stopped || sequence !== conversationRequestRef.current) return;
+        setChatError(error instanceof Error ? error.message : '状态刷新失败，正在重试');
+      }
+    });
+    return () => { stopped = true; stop(); };
+  }, [view, hasPendingReply, readyToSend, isReplying, isResetting, selected, loadConversation]);
 
   async function resetConversation() {
     if (actionRef.current || isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply) return;
@@ -668,7 +688,7 @@ export function RoleplayApp({
     let receivedText = false;
     let shouldRemoveOptimisticMessage = false;
     try {
-      const response = await fetch('/api/chat', {
+      const response = await fetchChatResponse('/api/chat', {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -679,6 +699,7 @@ export function RoleplayApp({
           characterId: selected.id,
           conversationId: conversationIds[selected.id],
           conversationVersion: conversationVersions[selected.id],
+          utcOffsetMinutes: -new Date().getTimezoneOffset(),
           content,
           mode: isOpening ? 'start' : 'chat',
           messageId: userMessage.id,

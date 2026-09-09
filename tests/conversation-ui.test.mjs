@@ -32,6 +32,7 @@ function harness() {
     if (specifier === 'react') return react;
     if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
     if (specifier === '@/lib/chat-events') return loadTs(path.join(root, 'lib/chat-events.ts'));
+    if (specifier === '@/lib/conversation-recovery') return loadTs(path.join(root, 'lib/conversation-recovery.ts'));
     if (specifier === 'next/image') return { default: 'Image' };
     return components;
   }, loaded, loaded.exports);

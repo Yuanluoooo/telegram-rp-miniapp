@@ -8,6 +8,7 @@ import type { Message } from './chatbox/types';
 export type ChatHistoryMessage = {
   role: 'user' | 'assistant';
   content: string;
+  reasoning?: string | null;
   createdAt: number;
   kind?: 'chat' | 'character_card';
 };
@@ -21,6 +22,7 @@ export function buildChatboxMessages({
   userMessage,
   model,
   now = Date.now(),
+  utcOffsetMinutes = 0,
 }: {
   systemPrompt: string;
   characterCard: string;
@@ -30,6 +32,7 @@ export function buildChatboxMessages({
   userMessage: string;
   model: string;
   now?: number;
+  utcOffsetMinutes?: number;
 }): ModelMessage[] {
   // D1 stores seconds; upstream uses milliseconds. Keep the first-request
   // anchor at second precision so the next history rebuild has identical bytes.
@@ -55,7 +58,10 @@ export function buildChatboxMessages({
       id: `history-${index}`,
       role: message.role,
       timestamp: message.createdAt * 1000,
-      contentParts: [{ type: 'text' as const, text: message.content }],
+      contentParts: [
+        ...(message.role === 'assistant' && message.reasoning ? [{ type: 'reasoning' as const, text: message.reasoning }] : []),
+        { type: 'text' as const, text: message.content },
+      ],
     })),
     {
       id: 'current',
@@ -66,11 +72,11 @@ export function buildChatboxMessages({
   ];
   const runtimePrompt = buildModelSystemPrompt(model, '', {
     conversationStartedAt: startedAt,
-    conversationStartUtcOffsetMinutes: 0,
+    conversationStartUtcOffsetMinutes: utcOffsetMinutes,
   });
   const injected = injectModelSystemPrompt(model, messages, '', 'system', runtimePrompt);
   const ordered = sequenceMessages(
-    insertTimeGapReminders(injected, { anchorTimestamp: startedAt, now }),
+    insertTimeGapReminders(injected, { anchorTimestamp: startedAt, now, utcOffsetMinutes }),
   );
   return ordered.map((message): ModelMessage => {
     // Match Chatbox's plain-text branch of convertToModelMessages: system
@@ -81,6 +87,10 @@ export function buildChatboxMessages({
     if (message.role === 'system') {
       return { role: 'system', content: parts.map((part) => part.text).join('\n') };
     }
-    return { role: message.role, content: parts };
+    if (message.role === 'assistant') {
+      return { role: 'assistant', content: message.contentParts.flatMap((part) =>
+        part.type === 'text' || part.type === 'reasoning' ? [{ type: part.type, text: part.text }] : []) };
+    }
+    return { role: 'user', content: parts };
   });
 }

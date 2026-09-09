@@ -3,7 +3,8 @@ import { ensureConversationState } from '@/lib/conversation-state';
 
 export const WELCOME_CREDIT = 7_000;
 export const MESSAGE_CREDIT_COST = 1_000;
-const STALE_PROCESSING_SECONDS = 120;
+export const STALE_PROCESSING_SECONDS = 120;
+export const MAX_PROCESSING_SECONDS = 22 * 60;
 
 export type CreditAccount = {
   balance: number;
@@ -119,12 +120,12 @@ export async function cleanupStaleMessages(db: D1Database, userId: string, chara
        WHERE c.user_id = ?1
          AND m.role = 'user'
          AND m.status = 'processing'
-         AND COALESCE(m.processing_updated_at, m.created_at) <= ?2
+         AND (COALESCE(m.processing_updated_at, m.created_at) <= ?2 OR m.created_at <= ?5)
          AND (?3 IS NULL OR c.character_id = ?3)
        ORDER BY m.created_at ASC
        LIMIT ?4`,
     )
-    .bind(userId, now - STALE_PROCESSING_SECONDS, characterId ?? null, characterId ? 50 : 5)
+    .bind(userId, now - STALE_PROCESSING_SECONDS, characterId ?? null, characterId ? 50 : 5, now - MAX_PROCESSING_SECONDS)
     .all<{ id: string }>();
   for (const message of staleMessages.results) {
     await refundMessageCharge(db, userId, message.id, now - STALE_PROCESSING_SECONDS);
@@ -420,7 +421,7 @@ export async function refundMessageCharge(
              JOIN conversations c ON c.id = m.conversation_id
              WHERE m.id = ?7 AND c.user_id = ?4
                AND m.role = 'user' AND m.status = 'processing'
-               AND (?8 IS NULL OR COALESCE(m.processing_updated_at, m.created_at) <= ?8)
+               AND (?8 IS NULL OR COALESCE(m.processing_updated_at, m.created_at) <= ?8 OR m.created_at <= ?9)
            )`,
       )
       .bind(
@@ -432,6 +433,7 @@ export async function refundMessageCharge(
         -MESSAGE_CREDIT_COST,
         messageId,
         staleBefore ?? null,
+        now - MAX_PROCESSING_SECONDS,
       ),
     db
       .prepare(
