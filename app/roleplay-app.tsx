@@ -47,6 +47,8 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import type { PublicCharacterProfile } from '@/lib/characters';
+import type { RecentConversation as ConversationPreview } from '@/lib/chat-store';
+import { currentTheatreLabel, conversationTimeLabel } from '@/lib/conversation-display';
 import { readChatEvents } from '@/lib/chat-events';
 import { getTelegramHeaders, prepareTelegram } from '@/lib/telegram-client';
 import { fetchChatResponse, fetchConversationJson, startConversationPolling } from '@/lib/conversation-recovery';
@@ -60,14 +62,6 @@ type ChatMessage = {
 };
 
 type AppView = 'discover' | 'recent' | 'messages' | 'profile' | 'chat';
-
-type ConversationPreview = {
-  conversationId: string;
-  characterId: string;
-  lastMessage: string;
-  lastMessageRole: 'assistant' | 'user';
-  lastMessageAt: number;
-};
 
 type QuotaResponse = {
   userId: string;
@@ -128,38 +122,6 @@ function nowLabel() {
   }).format(new Date());
 }
 
-function currentTheatreLabel() {
-  const weekdayLabels = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  return `${weekdayLabels[new Date().getDay()]} · 晚间剧场`;
-}
-
-function conversationTimeLabel(timestamp: number) {
-  const messageDate = new Date(timestamp * 1_000);
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const messageDay = new Date(
-    messageDate.getFullYear(),
-    messageDate.getMonth(),
-    messageDate.getDate(),
-  );
-  const dayDifference = Math.round(
-    (today.getTime() - messageDay.getTime()) / 86_400_000,
-  );
-
-  if (dayDifference === 0) {
-    return new Intl.DateTimeFormat('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(messageDate);
-  }
-  if (dayDifference === 1) return '昨天';
-  if (messageDate.getFullYear() === now.getFullYear()) {
-    return `${messageDate.getMonth() + 1}月${messageDate.getDate()}日`;
-  }
-  return `${messageDate.getFullYear()}/${messageDate.getMonth() + 1}/${messageDate.getDate()}`;
-}
-
 export function RoleplayApp({
   characters,
 }: {
@@ -214,6 +176,7 @@ export function RoleplayApp({
     'idle' | 'loading' | 'ready' | 'error'
   >('idle');
   const [conversationListError, setConversationListError] = useState('');
+  const [conversationSearch, setConversationSearch] = useState('');
   const [selectedRechargePlan, setSelectedRechargePlan] =
     useState<RechargePlan>(rechargePlans[0]);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -221,13 +184,19 @@ export function RoleplayApp({
   const conversationRequestRef = useRef(0);
   const conversationFetchRef = useRef(0);
   const conversationListRequestRef = useRef(0);
-  const chatReturnViewRef = useRef<'discover' | 'messages'>('discover');
+  const conversationListInFlightRef = useRef<number | null>(null);
+  const [chatReturnView, setChatReturnView] = useState<'discover' | 'messages' | 'recent'>('discover');
   const actionRef = useRef<{ kind: 'send' | 'reset'; characterId: string } | null>(null);
   const visibleCharacterRef = useRef(firstCharacter.id);
   const recoveryDraftRef = useRef<Record<string, { id: string; content: string }>>({});
   const resetTargetRef = useRef<{ characterId: string; conversationId: string | null; conversationVersion: number } | null>(null);
   const hasPendingReply = pendingByCharacter[selected.id] ?? false;
   const readyToSend = conversationReady[selected.id] ?? false;
+  const showingConversations = view === 'messages' || view === 'recent';
+  const searchTerm = conversationSearch.trim().toLocaleLowerCase();
+  const visibleConversations = conversationPreviews.filter((conversation) =>
+    `${conversation.characterName} ${conversation.lastMessage}`.toLocaleLowerCase().includes(searchTerm),
+  );
 
   const messages = useMemo(
     () => messagesByCharacter[selected.id] ?? initialMessages(selected),
@@ -287,38 +256,32 @@ export function RoleplayApp({
   }, [getAccountHeaders]);
 
   const loadConversationPreviews = useCallback(async () => {
+    if (!authenticated || conversationListInFlightRef.current !== null) return;
     const requestSequence = ++conversationListRequestRef.current;
+    conversationListInFlightRef.current = requestSequence;
     setConversationListStatus('loading');
     setConversationListError('');
     try {
-      const response = await fetch('/api/conversations', {
+      const data = await fetchConversationJson<{ conversations: ConversationPreview[] }>('/api/conversations', {
         headers: getAccountHeaders(),
         credentials: 'include',
         cache: 'no-store',
       });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error || `消息加载失败（${response.status}）`);
-      }
-
-      const data = (await response.json()) as {
-        conversations?: ConversationPreview[];
-      };
       if (conversationListRequestRef.current !== requestSequence) return;
-      setConversationPreviews(
-        Array.isArray(data.conversations) ? data.conversations : [],
-      );
+      if (!Array.isArray(data.conversations)) throw new Error('消息列表暂时不可用，请刷新重试');
+      setConversationPreviews(data.conversations);
       setConversationListStatus('ready');
     } catch (error) {
       if (conversationListRequestRef.current !== requestSequence) return;
+      setConversationPreviews([]);
       setConversationListError(
         error instanceof Error ? error.message : '消息暂时加载失败',
       );
       setConversationListStatus('error');
+    } finally {
+      if (conversationListInFlightRef.current === requestSequence) conversationListInFlightRef.current = null;
     }
-  }, [getAccountHeaders]);
+  }, [getAccountHeaders, authenticated]);
 
   useEffect(() => {
     let cancelled = false;
@@ -390,8 +353,23 @@ export function RoleplayApp({
   }, []);
 
   useEffect(() => {
-    if (view === 'messages' && authenticated) void loadConversationPreviews();
-  }, [loadConversationPreviews, view, authenticated]);
+    if (!showingConversations || !authenticated) return;
+    const refresh = async () => {
+      if (document.visibilityState === 'visible') await loadConversationPreviews();
+    };
+    void loadConversationPreviews();
+    const stop = startConversationPolling(refresh, 15_000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+      // A snapshot requested before a reset must not put the cleared row back.
+      conversationListRequestRef.current += 1;
+      conversationListInFlightRef.current = null;
+    };
+  }, [loadConversationPreviews, showingConversations, authenticated]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -422,7 +400,7 @@ export function RoleplayApp({
         setRechargeOpen(false);
         return;
       }
-      setView(view === 'chat' ? chatReturnViewRef.current : 'discover');
+      setView(view === 'chat' ? chatReturnView : 'discover');
     };
     if (view === 'chat' || rechargeOpen || resetOpen) {
       backButton?.show();
@@ -431,7 +409,7 @@ export function RoleplayApp({
       backButton?.hide();
     }
     return () => backButton?.offClick(handleBack);
-  }, [rechargeOpen, resetOpen, view]);
+  }, [rechargeOpen, resetOpen, view, chatReturnView]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -530,13 +508,11 @@ export function RoleplayApp({
     setChatError('');
     setChatNotice('');
     setSelected(character);
-    setView((currentView) => {
-      chatReturnViewRef.current = currentView === 'messages' ? 'messages' : 'discover';
-      return 'chat';
-    });
+    setChatReturnView(view === 'messages' || view === 'recent' ? view : 'discover');
+    setView('chat');
     // Returning to an active stream must not replace its partial reply with DB history.
     await loadConversation(character);
-  }, [loadConversation, authenticated, authState]);
+  }, [loadConversation, authenticated, authState, view]);
 
   useEffect(() => {
     if (view !== 'chat' || (!hasPendingReply && readyToSend) || isReplying || isResetting) return;
@@ -858,9 +834,9 @@ export function RoleplayApp({
       <main className="app-shell chat-shell">
         <header className="chat-header">
           <Button
-            aria-label="返回角色大厅"
+            aria-label={chatReturnView === 'discover' ? '返回角色大厅' : '返回消息列表'}
             className="rounded-full text-white/80 hover:bg-white/10"
-            onClick={() => setView('discover')}
+            onClick={() => setView(chatReturnView)}
             size="icon-lg"
             variant="ghost"
           >
@@ -1088,9 +1064,91 @@ export function RoleplayApp({
       <div className="ambient ambient-one" />
       <div className="ambient ambient-two" />
 
+      {showingConversations ? (
+        <section className="inbox-panel" aria-labelledby="inbox-title">
+          <header className="inbox-header">
+            <div>
+              <p className="eyebrow">慕语 · 你的对话</p>
+              <h1 id="inbox-title">{view === 'messages' ? '消息' : '最近的故事'}</h1>
+            </div>
+            {authenticated && (
+              <Button aria-label="刷新消息列表" variant="ghost" className="inbox-refresh"
+                disabled={conversationListStatus === 'loading'} onClick={() => void loadConversationPreviews()}>
+                <RotateCcw className={conversationListStatus === 'loading' ? 'animate-spin' : ''} />
+                <span>{conversationListStatus === 'loading' ? '更新中' : '刷新'}</span>
+              </Button>
+            )}
+          </header>
+          {!authenticated ? (
+            <div className="inbox-state">
+              <MessageCircle aria-hidden="true" />
+              <h2>{authState === 'guest' ? '登录后查看消息' : authState === 'loading' ? '正在验证登录状态…' : '暂时无法读取账号'}</h2>
+              <p>{authState === 'guest' ? '和角色聊过的故事，会保存在这里。' : authState === 'error' ? authError : '请稍候'}</p>
+              {authState === 'guest' && <Button onClick={() => window.location.assign('/login')}>邮箱注册／登录</Button>}
+              {authState === 'error' && <Button onClick={() => window.location.reload()}>刷新登录状态</Button>}
+            </div>
+          ) : (
+            <>
+              <div className="inbox-search">
+                <Search aria-hidden="true" />
+                <Input aria-label="搜索对话" placeholder="搜索角色或最近消息" value={conversationSearch}
+                  onChange={(event) => setConversationSearch(event.target.value)} />
+              </div>
+              {conversationListStatus === 'error' ? (
+                <div className="inbox-state" role="alert">
+                  <MessageCircle aria-hidden="true" /><h2>消息暂时加载失败</h2>
+                  <p>{conversationListError}</p>
+                  <Button onClick={() => void loadConversationPreviews()}>重新加载</Button>
+                </div>
+              ) : conversationPreviews.length === 0 && conversationListStatus !== 'ready' ? (
+                <div className="inbox-state" aria-live="polite"><RotateCcw className="animate-spin" aria-hidden="true" /><p>正在读取你的对话…</p></div>
+              ) : conversationPreviews.length === 0 ? (
+                <div className="inbox-state">
+                  <MessageCircle aria-hidden="true" /><h2>还没有开始的对话</h2>
+                  <p>选择一个角色，开始你们的第一段故事。</p>
+                  <Button onClick={() => setView('discover')}>去发现角色</Button>
+                </div>
+              ) : visibleConversations.length === 0 ? (
+                <div className="inbox-state"><Search aria-hidden="true" /><h2>没有找到相关对话</h2>
+                  <Button variant="secondary" onClick={() => setConversationSearch('')}>清除搜索</Button></div>
+              ) : (
+                <ul className="inbox-list" aria-label="已聊角色" aria-busy={conversationListStatus === 'loading'}>
+                  {visibleConversations.map((conversation) => {
+                    const character = characters.find((item) => item.id === conversation.characterId);
+                    const available = conversation.available && Boolean(character);
+                    const name = conversation.characterName;
+                    return (
+                      <li key={conversation.characterId}>
+                        <button className="inbox-row" type="button" disabled={!available}
+                          aria-label={available ? `继续与${name}的对话` : `${name}，角色暂不可用`}
+                          onClick={() => { if (available && character) void openChat(character); }}>
+                          <span className={`inbox-avatar bg-gradient-to-br ${character?.accent ?? ''}`}>
+                            {character ? <CharacterArtwork character={character} compact /> : name.slice(0, 1)}
+                          </span>
+                          <span className="inbox-copy">
+                            <span className="inbox-row-heading"><strong>{name}</strong>
+                              <time dateTime={new Date(conversation.lastMessageAt * 1_000).toISOString()}>{conversationTimeLabel(conversation.lastMessageAt)}</time>
+                            </span>
+                            <span className="inbox-preview">{conversation.lastMessage
+                              ? `${conversation.lastMessageRole === 'user' ? '你：' : ''}${conversation.lastMessage}`
+                              : conversation.pending ? '正在生成开场…' : '点击继续对话'}</span>
+                            {!available ? <span className="inbox-note">{conversation.available ? '角色资料已更新，请刷新页面后继续' : '角色已下架，暂不能继续对话'}</span>
+                              : conversation.pending ? <span className="inbox-note inbox-pending">回复处理中…</span> : null}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
+          )}
+        </section>
+      ) : (
+      <>
       <header className="home-header">
         <div>
-          <p className="eyebrow">周一 · 晚间剧场</p>
+          <p className="eyebrow">{theatreLabel}</p>
           <h1>今晚，想进入谁的故事？</h1>
         </div>
         <button
@@ -1237,6 +1295,8 @@ export function RoleplayApp({
         </div>
       </section>
 
+      </>
+      )}
       <nav aria-label="主导航" className="bottom-nav">
         <NavItem
           active={view === 'discover'}
@@ -1254,10 +1314,10 @@ export function RoleplayApp({
           <Sparkles />
         </button>
         <NavItem
-          active={false}
+          active={view === 'messages'}
           icon={<MessageCircle />}
           label="消息"
-          onClick={() => setView('recent')}
+          onClick={() => setView('messages')}
         />
         <NavItem
           active={view === 'profile'}
@@ -1321,7 +1381,7 @@ export function RoleplayApp({
         </DialogContent>
       </Dialog>
 
-      {view !== 'discover' && (
+      {view === 'profile' && (
         <div className="overlay-panel">
           <div className="overlay-card">
             <Button
@@ -1335,15 +1395,13 @@ export function RoleplayApp({
             </Button>
             <div className="profile-large">{viewerLabel}</div>
             <p className="eyebrow mt-5">抢先体验</p>
-            <h2>{view === 'profile' ? '你的故事档案' : '最近的故事'}</h2>
+            <h2>你的故事档案</h2>
             <p>
-              {view === 'profile'
-                ? !authenticated
+              {!authenticated
                   ? authState === 'guest' ? '使用邮箱验证码注册／登录，无需 Telegram 账号。' : authError || '正在验证登录状态…'
                   : creditBalance === null
                   ? quotaError || '正在读取你的账号与额度。'
-                  : `当前可用 ${creditBalance.toLocaleString('zh-CN')} 额度，每发送一条消息消耗 ${messageCost.toLocaleString('zh-CN')}。`
-                : `和${characters[0].name}的故事还在等待你继续。`}
+                  : `当前可用 ${creditBalance.toLocaleString('zh-CN')} 额度，每发送一条消息消耗 ${messageCost.toLocaleString('zh-CN')}。`}
             </p>
             <div className="mt-6 grid gap-2">
               {view === 'profile' && authenticated && (
@@ -1384,13 +1442,9 @@ export function RoleplayApp({
               )}
               <Button
                 className="h-10 w-full rounded-xl"
-                onClick={() =>
-                  view === 'recent'
-                    ? openChat(characters[0])
-                    : setView('discover')
-                }
+                onClick={() => setView('discover')}
               >
-                {view === 'recent' ? '继续故事' : '返回发现'}
+                返回发现
               </Button>
             </div>
           </div>
@@ -1403,9 +1457,11 @@ export function RoleplayApp({
 function CharacterArtwork({
   character,
   featured = false,
+  compact = false,
 }: {
   character: PublicCharacterProfile;
   featured?: boolean;
+  compact?: boolean;
 }) {
   const artwork = characterArtwork[character.id];
   const [imageFailed, setImageFailed] = useState(false);
@@ -1425,7 +1481,7 @@ function CharacterArtwork({
       onError={() => setImageFailed(true)}
       priority={featured}
       sizes={
-        featured
+        compact ? '56px' : featured
           ? '(max-width: 520px) 42vw, (max-width: 760px) 43vw, 327px'
           : '(max-width: 520px) 46vw, (max-width: 760px) 31vw, 230px'
       }
@@ -1449,6 +1505,7 @@ function NavItem({
   return (
     <button
       className={active ? 'nav-item nav-item-active' : 'nav-item'}
+      aria-current={active ? 'page' : undefined}
       onClick={onClick}
     >
       {icon}

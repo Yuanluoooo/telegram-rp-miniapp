@@ -13,6 +13,9 @@ export type StoredMessage = {
 export type RecentConversation = {
   conversationId: string;
   characterId: string;
+  characterName: string;
+  available: boolean;
+  pending: boolean;
   lastMessage: string;
   lastMessageRole: 'assistant' | 'user';
   lastMessageAt: number;
@@ -61,21 +64,18 @@ export async function listRecentConversations(
            ) AS recent_rank
          FROM conversations conversation
          WHERE conversation.user_id = ?1
-           AND EXISTS (
-             SELECT 1
-             FROM messages existing_message
-             WHERE existing_message.conversation_id = conversation.id
-               AND existing_message.status = 'complete'
-           )
        )
        SELECT
          recent_conversation.id AS conversationId,
          recent_conversation.character_id AS characterId,
-         latest_message.role AS lastMessageRole,
+         COALESCE(character.name, '已下架角色') AS characterName,
+         COALESCE(character.status = 'published', 0) AS available,
+         pending_message.rowid IS NOT NULL AS pending,
+         COALESCE(latest_message.role, 'assistant') AS lastMessageRole,
          substr(
            trim(
              replace(
-               replace(latest_message.content, char(13), ' '),
+               replace(COALESCE(latest_message.content, ''), char(13), ' '),
                char(10),
                ' '
              )
@@ -83,31 +83,40 @@ export async function listRecentConversations(
            1,
            180
          ) AS lastMessage,
-         latest_message.created_at AS lastMessageAt
+         MAX(COALESCE(latest_message.created_at, 0),
+             COALESCE(pending_message.created_at, 0)) AS lastMessageAt
        FROM ranked_conversations recent_conversation
-       JOIN characters character
+       LEFT JOIN characters character
          ON character.id = recent_conversation.character_id
-        AND character.status = 'published'
-       JOIN messages latest_message
+       LEFT JOIN messages latest_message
          ON latest_message.rowid = (
            SELECT candidate_message.rowid
            FROM messages candidate_message
            WHERE candidate_message.conversation_id = recent_conversation.id
              AND candidate_message.status = 'complete'
+             AND candidate_message.kind = 'chat'
            ORDER BY candidate_message.created_at DESC, candidate_message.rowid DESC
            LIMIT 1
          )
+       LEFT JOIN messages pending_message
+         ON pending_message.rowid = (
+           SELECT pending.rowid FROM messages pending
+           WHERE pending.conversation_id = recent_conversation.id
+             AND pending.role = 'user' AND pending.status = 'processing'
+           ORDER BY pending.created_at DESC, pending.rowid DESC
+           LIMIT 1
+         )
        WHERE recent_conversation.recent_rank = 1
+         AND (latest_message.rowid IS NOT NULL OR pending_message.rowid IS NOT NULL)
        ORDER BY
-         latest_message.created_at DESC,
+         lastMessageAt DESC,
          recent_conversation.last_message_at DESC,
-         recent_conversation.id DESC
-       LIMIT 100`,
+         recent_conversation.id DESC`,
     )
     .bind(userId)
-    .all<RecentConversation>();
+    .all<Omit<RecentConversation, 'available' | 'pending'> & { available: number; pending: number }>();
 
-  return result.results;
+  return result.results.map((row) => ({ ...row, available: Boolean(row.available), pending: Boolean(row.pending) }));
 }
 
 export async function listMessages(db: D1Database, conversationId: string) {
