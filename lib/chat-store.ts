@@ -111,12 +111,11 @@ export async function listMessages(db: D1Database, conversationId: string) {
       `SELECT id, role, content, created_at AS createdAt
        FROM messages
        WHERE conversation_id = ?1 AND status = 'complete'
-       ORDER BY created_at DESC, rowid DESC
-       LIMIT 80`,
+       ORDER BY created_at ASC, rowid ASC`,
     )
     .bind(conversationId)
     .all<StoredMessage>();
-  return result.results.reverse();
+  return result.results;
 }
 
 export async function resetCharacterConversations(

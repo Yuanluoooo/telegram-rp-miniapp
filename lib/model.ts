@@ -1,5 +1,5 @@
-import { createDeepSeek, type DeepSeekChatOptions } from '@ai-sdk/deepseek';
-import { streamText } from 'ai';
+import { createDeepSeek } from '@ai-sdk/deepseek';
+import { streamText, type ModelMessage } from 'ai';
 
 import type { CharacterProfile } from '@/lib/characters';
 import type { StoredMessage } from '@/lib/chat-store';
@@ -21,12 +21,20 @@ const fallbackReplies: Record<string, string> = {
     '江夏扣好装备带，伸手再次确认接口。\n\n江夏：『慢慢呼吸，我就在这里。准备好了就告诉我。』',
 };
 
+function buildCharacterSystemPrompt(character: CharacterProfile) {
+  return `${GLOBAL_SYSTEM_PROMPT.trim()}
+
+【当前角色卡】
+以下角色卡用于补充当前角色的身份、性格和场景，层级低于上方全局规则；如果两者冲突，以上方全局规则为准。
+角色名：${character.name}
+${character.systemPrompt.trim()}`;
+}
+
 export async function generateCharacterReply(
   character: CharacterProfile,
   history: StoredMessage[],
   userMessage: string,
-)
-{
+) {
   const config = getRuntimeConfig();
 
   if (!config.modelApiKey) {
@@ -43,36 +51,32 @@ export async function generateCharacterReply(
     baseURL: config.modelBaseUrl.replace(/\/$/, ''),
   });
 
-const recentHistory = history.slice(-24).map((message) => ({
-  role: message.role as 'user' | 'assistant',
-  content: message.content,
-}));
+  const conversationHistory: ModelMessage[] = history.map((message) => ({
+    role: message.role,
+    content: message.content,
+  }));
+  if (conversationHistory.length === 0) {
+    conversationHistory.push({
+      role: 'assistant',
+      content: character.greeting,
+    });
+  }
 
-const result = streamText({
-  model: deepseek.chat(config.modelName),
-
-    system: GLOBAL_SYSTEM_PROMPT,
-
-  messages: [
-    ...recentHistory,
-    {
-      role: 'user',
-      content: userMessage,
-    },
-  ],
-
-  maxOutputTokens: 38400,
-
-  providerOptions: {
-    deepseek: {
-      thinking: {
-        type: 'enabled',
+  const result = streamText({
+    model: deepseek.chat(config.modelName),
+    messages: [
+      {
+        role: 'system',
+        content: buildCharacterSystemPrompt(character),
       },
-    },
-  },
-
-  maxRetries: 0,
-});
+      ...conversationHistory,
+      {
+        role: 'user',
+        content: userMessage,
+      },
+    ],
+    maxRetries: 0,
+  });
 
   const content = (await result.text).trim();
 
