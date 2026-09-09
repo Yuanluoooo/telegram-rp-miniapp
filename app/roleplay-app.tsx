@@ -183,6 +183,9 @@ export function RoleplayApp({
   const [conversationIds, setConversationIds] = useState<
     Record<string, string>
   >({});
+  const [conversationVersions, setConversationVersions] = useState<Record<string, number>>({});
+  const [conversationReady, setConversationReady] = useState<Record<string, boolean>>({});
+  const [pendingByCharacter, setPendingByCharacter] = useState<Record<string, boolean>>({});
   const [draft, setDraft] = useState('');
   const [isReplying, setIsReplying] = useState(false);
   const [isLoadingConversation, setIsLoadingConversation] = useState(false);
@@ -214,6 +217,12 @@ export function RoleplayApp({
   const conversationRequestRef = useRef(0);
   const conversationListRequestRef = useRef(0);
   const chatReturnViewRef = useRef<'discover' | 'messages'>('discover');
+  const actionRef = useRef<{ kind: 'send' | 'reset'; characterId: string } | null>(null);
+  const visibleCharacterRef = useRef(firstCharacter.id);
+  const recoveryDraftRef = useRef<Record<string, { id: string; content: string }>>({});
+  const resetTargetRef = useRef<{ characterId: string; conversationId: string | null; conversationVersion: number } | null>(null);
+  const hasPendingReply = pendingByCharacter[selected.id] ?? false;
+  const readyToSend = conversationReady[selected.id] ?? false;
 
   const messages = useMemo(
     () => messagesByCharacter[selected.id] ?? initialMessages(selected),
@@ -388,30 +397,20 @@ export function RoleplayApp({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isReplying]);
 
-  const openChat = useCallback(async (character: PublicCharacterProfile) => {
+  const loadConversation = useCallback(async (character: PublicCharacterProfile) => {
+    if (actionRef.current?.characterId === character.id || visibleCharacterRef.current !== character.id) return;
     const requestSequence = ++conversationRequestRef.current;
     setIsLoadingConversation(true);
-    setChatError('');
-    setChatNotice('');
-    setSelected(character);
-    setMessagesByCharacter((current) =>
-      current[character.id]
-        ? current
-        : { ...current, [character.id]: initialMessages(character) },
-    );
-    setView((currentView) => {
-      chatReturnViewRef.current =
-        currentView === 'messages' ? 'messages' : 'discover';
-      return 'chat';
-    });
 
     try {
       const response = await fetch(
         `/api/conversations/latest?characterId=${encodeURIComponent(character.id)}`,
         { headers: getTelegramHeaders(), credentials: 'include' },
       );
-      if (!response.ok) return;
+      if (!response.ok) throw new Error('读取会话失败，请点击刷新会话重试');
       const data = (await response.json()) as {
+        conversationVersion: number;
+        pending: boolean;
         conversation?: { id: string } | null;
         messages?: Array<{
           id: string;
@@ -421,6 +420,21 @@ export function RoleplayApp({
         }>;
       };
       if (requestSequence !== conversationRequestRef.current) return;
+      if (!Number.isSafeInteger(data.conversationVersion) || data.conversationVersion < 0 || typeof data.pending !== 'boolean') {
+        throw new Error('会话版本不匹配，请重新打开小程序');
+      }
+      setConversationVersions((current) => ({ ...current, [character.id]: data.conversationVersion }));
+      setPendingByCharacter((current) => ({ ...current, [character.id]: data.pending }));
+      setConversationReady((current) => ({ ...current, [character.id]: true }));
+      const recovery = recoveryDraftRef.current[character.id];
+      if (recovery) {
+        if (data.messages?.some((message) => message.id === recovery.id)) {
+          delete recoveryDraftRef.current[character.id];
+        } else if (!data.pending) {
+          setDraft((current) => current || recovery.content);
+          delete recoveryDraftRef.current[character.id];
+        }
+      }
       if (data.conversation?.id) {
         setConversationIds((current) => ({
           ...current,
@@ -451,16 +465,50 @@ export function RoleplayApp({
             : initialMessages(character),
         }));
       }
-    } catch {
-      setChatError('读取会话失败，请重新打开角色');
+    } catch (error) {
+      if (requestSequence !== conversationRequestRef.current) return;
+      setConversationReady((current) => ({ ...current, [character.id]: false }));
+      setChatError(error instanceof Error ? error.message : '读取会话失败，请刷新会话');
     } finally {
       if (requestSequence === conversationRequestRef.current) setIsLoadingConversation(false);
     }
   }, []);
 
+  const openChat = useCallback(async (character: PublicCharacterProfile) => {
+    if (actionRef.current?.kind === 'reset') return;
+    visibleCharacterRef.current = character.id;
+    conversationRequestRef.current += 1;
+    setIsLoadingConversation(false);
+    setChatError('');
+    setChatNotice('');
+    setSelected(character);
+    setView((currentView) => {
+      chatReturnViewRef.current = currentView === 'messages' ? 'messages' : 'discover';
+      return 'chat';
+    });
+    // Returning to an active stream must not replace its partial reply with DB history.
+    await loadConversation(character);
+  }, [loadConversation]);
+
+  useEffect(() => {
+    if (view !== 'chat' || !hasPendingReply || isReplying || isResetting) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      await loadConversation(selected);
+      if (!stopped) timer = setTimeout(() => void refresh(), 10_000);
+    };
+    timer = setTimeout(() => void refresh(), 10_000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [view, hasPendingReply, isReplying, isResetting, selected, loadConversation]);
+
   async function resetConversation() {
-    if (isReplying || isResetting) return;
+    if (actionRef.current || isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply) return;
     const character = selected;
+    const target = resetTargetRef.current;
+    if (!target || target.characterId !== character.id) return;
+    actionRef.current = { kind: 'reset', characterId: character.id };
+    conversationRequestRef.current += 1;
     setIsResetting(true);
     setResetError('');
     setChatError('');
@@ -473,7 +521,7 @@ export function RoleplayApp({
           'Content-Type': 'application/json',
           ...getTelegramHeaders(),
         },
-        body: JSON.stringify({ characterId: character.id }),
+        body: JSON.stringify(target),
       });
       if (!response.ok) {
         const body = (await response.json().catch(() => null)) as {
@@ -481,6 +529,12 @@ export function RoleplayApp({
         } | null;
         throw new Error(body?.error || `重置失败（${response.status}）`);
       }
+
+      const result = await response.json() as { conversationVersion: number };
+      if (!Number.isSafeInteger(result.conversationVersion)) throw new Error('请刷新会话确认重置结果');
+      setConversationVersions((current) => ({ ...current, [character.id]: result.conversationVersion }));
+      setPendingByCharacter((current) => ({ ...current, [character.id]: false }));
+      delete recoveryDraftRef.current[character.id];
 
       conversationRequestRef.current += 1;
       setConversationIds((current) => {
@@ -503,7 +557,10 @@ export function RoleplayApp({
         error instanceof Error ? error.message : '重置失败，请稍后再试',
       );
     } finally {
+      actionRef.current = null;
       setIsResetting(false);
+      void loadConversation(character);
+      void loadQuota();
     }
   }
 
@@ -573,7 +630,7 @@ export function RoleplayApp({
   async function submitMessage(event?: SyntheticEvent<HTMLFormElement>, isOpening = false) {
     event?.preventDefault();
     const content = isOpening ? '' : draft;
-    if ((!isOpening && !content.trim()) || isReplying || isLoadingConversation) return;
+    if ((!isOpening && !content.trim()) || actionRef.current || isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply) return;
     if (accountStatus && accountStatus !== 'active') {
       setChatError('当前账号已暂停使用');
       return;
@@ -585,6 +642,8 @@ export function RoleplayApp({
       return;
     }
 
+    actionRef.current = { kind: 'send', characterId: selected.id };
+    conversationRequestRef.current += 1;
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'user',
@@ -619,6 +678,7 @@ export function RoleplayApp({
         body: JSON.stringify({
           characterId: selected.id,
           conversationId: conversationIds[selected.id],
+          conversationVersion: conversationVersions[selected.id],
           content,
           mode: isOpening ? 'start' : 'chat',
           messageId: userMessage.id,
@@ -644,6 +704,7 @@ export function RoleplayApp({
       for await (const event of readChatEvents(response.body)) {
         if (event.type === 'meta') {
           setConversationIds((current) => ({ ...current, [selected.id]: event.conversationId }));
+          setConversationVersions((current) => ({ ...current, [selected.id]: event.conversationVersion }));
           assistantMessageId = event.messageId;
           quotaRequestRef.current += 1;
           setCreditBalance(event.balance);
@@ -696,6 +757,7 @@ export function RoleplayApp({
       }
       if (!receivedText) throw new Error('角色没有返回有效内容');
     } catch (error) {
+      if (!isOpening) recoveryDraftRef.current[selected.id] = { id: userMessage.id, content };
       setChatError(
         error instanceof Error ? error.message : '发送失败，请稍后再试',
       );
@@ -708,7 +770,7 @@ export function RoleplayApp({
         }));
       }
       if (shouldRemoveOptimisticMessage) {
-        if (!isOpening) setDraft((current) => current || content);
+        if (!isOpening && visibleCharacterRef.current === selected.id) setDraft((current) => current || content);
       } else {
         setMessagesByCharacter((current) => ({
           ...current,
@@ -719,8 +781,11 @@ export function RoleplayApp({
       }
       void loadQuota();
     } finally {
+      actionRef.current = null;
       setIsReplying(false);
       setReplyingCharacterId(null);
+      // Reconcile success, ambiguous EOF, or conflict; never automatically resend.
+      void loadConversation(selected);
     }
   }
 
@@ -756,9 +821,11 @@ export function RoleplayApp({
           <Button
             aria-label={`重置与${selected.name}的对话`}
             className="rounded-full text-white/70 hover:bg-white/10"
-            disabled={isReplying || isResetting}
+            disabled={isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply}
             onClick={() => {
               setResetError('');
+              resetTargetRef.current = { characterId: selected.id, conversationId: conversationIds[selected.id] ?? null,
+                conversationVersion: conversationVersions[selected.id] };
               setResetOpen(true);
             }}
             size="icon-lg"
@@ -782,12 +849,15 @@ export function RoleplayApp({
               <p className="text-base leading-7 text-white/70">{selected.description}</p>
               <Button
                 onClick={() => void submitMessage(undefined, true)}
-                disabled={isLoadingConversation || isResetting || (creditBalance !== null && creditBalance < messageCost)}
+                disabled={isLoadingConversation || isResetting || !readyToSend || hasPendingReply || (creditBalance !== null && creditBalance < messageCost)}
               >
-                {isLoadingConversation ? '读取会话中…' : '开始对话'}
+                {isLoadingConversation ? '读取会话中…' : hasPendingReply ? '开场生成中…' : '开始对话'}
               </Button>
               <p className="text-sm text-white/50">生成开场消耗 {messageCost.toLocaleString('zh-CN')} 额度</p>
             </div>
+          )}
+          {hasPendingReply && !isReplying && (
+            <p className="px-4 py-3 text-sm text-white/70" role="status">上一条回复仍在处理中，完成后会自动更新，请勿重复发送。</p>
           )}
           {messages.map((message) => (
             <article
@@ -872,6 +942,10 @@ export function RoleplayApp({
               {chatError}
             </p>
           )}
+          {(chatError || hasPendingReply) && !isReplying && (
+            <Button variant="ghost" disabled={isLoadingConversation || isResetting}
+              onClick={() => { setChatError(''); void loadConversation(selected); }}>刷新会话</Button>
+          )}
           {chatNotice && (
             <output className="mb-2 rounded-xl border border-emerald-300/15 bg-emerald-300/5 px-3 py-2 text-xs leading-5 text-emerald-100">
               {chatNotice}
@@ -880,7 +954,7 @@ export function RoleplayApp({
           <form className="composer" onSubmit={(event) => void submitMessage(event)}>
             <Input
               aria-label="输入聊天内容"
-              disabled={messages.length === 0 || isLoadingConversation}
+              disabled={messages.length === 0 || isLoadingConversation || isReplying || isResetting || !readyToSend || hasPendingReply}
               className="h-12 flex-1 border-0 bg-transparent px-1 text-[15px] text-white shadow-none placeholder:text-white/32 focus-visible:ring-0"
               onChange={(event) => setDraft(event.target.value)}
               placeholder={
@@ -897,6 +971,7 @@ export function RoleplayApp({
                 !draft.trim() ||
                 messages.length === 0 ||
                 isLoadingConversation ||
+                isResetting || !readyToSend || hasPendingReply ||
                 isReplying ||
                 (accountStatus !== null && accountStatus !== 'active') ||
                 (creditBalance !== null && creditBalance < messageCost)
@@ -931,7 +1006,7 @@ export function RoleplayApp({
               <AlertDialogCancel disabled={isResetting}>取消</AlertDialogCancel>
               <AlertDialogAction
                 className="reset-dialog-action"
-                disabled={isResetting || isReplying}
+                disabled={isResetting || isReplying || isLoadingConversation || !readyToSend || hasPendingReply}
                 onClick={resetConversation}
                 type="button"
               >

@@ -1,8 +1,7 @@
 import {
-  findLatestConversation,
+  readConversationSnapshot,
   listMessages,
   saveAssistantMessage,
-  type StoredMessage,
 } from '@/lib/chat-store';
 import { loadCharacter } from '@/lib/characters';
 import {
@@ -17,6 +16,7 @@ import { generateCharacterReply } from '@/lib/model';
 import { resolveViewer } from '@/lib/telegram-auth';
 import { createLiveChatStream } from '@/lib/live-chat-stream';
 import { waitUntil } from 'cloudflare:workers';
+import { isConversationVersion } from '@/lib/conversation-state';
 
 type ChatRequest = {
   characterId?: string;
@@ -24,6 +24,7 @@ type ChatRequest = {
   content?: string;
   messageId?: string;
   mode?: 'start' | 'chat';
+  conversationVersion?: number;
 };
 
 export async function POST(request: Request) {
@@ -34,10 +35,17 @@ export async function POST(request: Request) {
     return Response.json({ error: '请求格式不正确' }, { status: 400 });
   }
 
-  const characterId = body.characterId?.trim();
+  const characterId = typeof body.characterId === 'string' ? body.characterId.trim() : '';
   const isOpening = body.mode === 'start';
   const content = typeof body.content === 'string' ? body.content : '';
-  const requestedMessageId = body.messageId?.trim();
+  const requestedMessageId = typeof body.messageId === 'string' ? body.messageId.trim() : '';
+  const requestedConversationId = body.conversationId ?? null;
+  if (!isConversationVersion(body.conversationVersion)) {
+    return Response.json({ code: 'CONVERSATION_EXPIRED', error: '会话状态已更新，请重新打开角色后再发送' }, { status: 409 });
+  }
+  if (requestedConversationId !== null && (typeof requestedConversationId !== 'string' || !requestedConversationId || requestedConversationId.length > 120)) {
+    return Response.json({ error: '会话参数不正确' }, { status: 400 });
+  }
   if (!characterId || characterId.length > 120) {
     return Response.json({ error: '角色不存在' }, { status: 404 });
   }
@@ -87,44 +95,33 @@ export async function POST(request: Request) {
   if (!character)
     return Response.json({ error: '角色不存在或暂未发布' }, { status: 404 });
   const modelInput = isOpening ? character.systemPrompt : content;
-  let conversationId = body.conversationId;
-  let history: StoredMessage[] = [];
-  let isNewConversation = false;
+  let conversationId: string;
+  let isNewConversation: boolean;
 
   try {
-    if (conversationId) {
-      const ownedConversation = await db
-        .prepare(
-          `SELECT id FROM conversations
-             WHERE id = ?1 AND user_id = ?2 AND character_id = ?3
-             LIMIT 1`,
-        )
-        .bind(conversationId, viewer.id, character.id)
-        .first<{ id: string }>();
-      if (!ownedConversation) conversationId = undefined;
+    const snapshot = await readConversationSnapshot(db, viewer.id, character.id);
+    if (requestedConversationId !== (snapshot.conversation?.id ?? null)) {
+      return Response.json({ code: 'CONVERSATION_EXPIRED', error: '这段对话已重置或更新，请重新载入后再发送' }, { status: 409 });
     }
-    if (!conversationId) {
-      conversationId = (
-        await findLatestConversation(db, viewer.id, character.id)
-      )?.id;
+    if (snapshot.pending) {
+      return Response.json({ code: 'MESSAGE_PROCESSING', error: '上一条回复仍在处理中，请等待完成' }, { status: 409 });
     }
-    if (conversationId) history = await listMessages(db, conversationId);
+    if (snapshot.conversationVersion !== body.conversationVersion) {
+      return Response.json({ code: 'CONVERSATION_EXPIRED', error: '会话已有更新，请重新载入后再发送' }, { status: 409 });
+    }
+    if (isOpening && snapshot.messages.length > 0) {
+      return Response.json({ code: 'CONVERSATION_STARTED', error: '对话已经开始，请重新载入后继续' }, { status: 409 });
+    }
+    if (!isOpening && snapshot.messages.length === 0) {
+      return Response.json({ code: 'CONVERSATION_EXPIRED', error: '请先点击开始对话' }, { status: 409 });
+    }
+    isNewConversation = snapshot.conversation === null;
+    conversationId = snapshot.conversation?.id ?? crypto.randomUUID();
   } catch {
     return Response.json(
       { error: '读取会话失败，请稍后重试' },
       { status: 503 },
     );
-  }
-
-  if (isOpening && history.length > 0) {
-    return Response.json({ error: '对话已经开始，请重新打开会话继续' }, { status: 409 });
-  }
-  if (!isOpening && history.length === 0) {
-    return Response.json({ error: '请先点击开始对话' }, { status: 409 });
-  }
-  if (!conversationId) {
-    conversationId = crypto.randomUUID();
-    isNewConversation = true;
   }
 
   const userMessageId = requestedMessageId;
@@ -140,6 +137,7 @@ export async function POST(request: Request) {
       content: modelInput,
       messageKind: isOpening ? 'character_card' : 'chat',
       isNewConversation,
+      conversationVersion: body.conversationVersion,
     });
     if (!charge.ok) {
       if (charge.reason === 'insufficient') {
@@ -160,10 +158,13 @@ export async function POST(request: Request) {
       }
       return Response.json(
         {
-          error:
-            charge.reason === 'duplicate'
-              ? '这条消息已经提交，请勿重复发送'
-              : '消息状态发生冲突，请刷新后重试',
+          code: charge.reason === 'processing' ? 'MESSAGE_PROCESSING'
+            : charge.reason === 'duplicate' ? 'MESSAGE_DUPLICATE'
+            : charge.reason === 'started' ? 'CONVERSATION_STARTED' : 'CONVERSATION_EXPIRED',
+          error: charge.reason === 'processing' ? '上一条回复仍在处理中，请等待完成'
+            : charge.reason === 'duplicate' ? '这条消息已经提交，请勿重复发送'
+            : charge.reason === 'started' ? '对话已经开始，请重新载入后继续'
+            : '会话已重置或更新，本次未扣额度，请重新载入后再发送',
           balance: charge.balance,
           messageCost: MESSAGE_CREDIT_COST,
         },
@@ -183,13 +184,18 @@ export async function POST(request: Request) {
     meta: {
       type: 'meta',
       conversationId,
+      conversationVersion: body.conversationVersion + 1,
       messageId: assistantMessageId,
       balance: balanceAfterCharge,
       messageCost: MESSAGE_CREDIT_COST,
     },
     signal: request.signal,
-    generate: (onEvent, signal) =>
-      generateCharacterReply(character, history, modelInput, { onEvent, signal, isOpening }),
+    generate: async (onEvent, signal) => {
+      // The charge claims the single in-flight turn. Re-read after that claim so
+      // an earlier reply finishing during validation cannot leave stale history.
+      const history = await listMessages(db, conversationId);
+      return generateCharacterReply(character, history, modelInput, { onEvent, signal, isOpening });
+    },
     save: (reply) => saveAssistantMessage({
       db,
       userId: viewer.id,

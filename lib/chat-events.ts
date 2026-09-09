@@ -1,5 +1,5 @@
 export type ChatEvent =
-  | { type: 'meta'; conversationId: string; messageId: string; balance: number; messageCost: number }
+  | { type: 'meta'; conversationId: string; conversationVersion: number; messageId: string; balance: number; messageCost: number }
   | { type: 'status'; phase: 'thinking' | 'writing' | 'saving' }
   | { type: 'delta'; text: string }
   | { type: 'done' }

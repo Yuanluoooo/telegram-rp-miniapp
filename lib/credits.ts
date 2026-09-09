@@ -1,4 +1,5 @@
 import type { Viewer } from '@/lib/telegram-auth';
+import { ensureConversationState } from '@/lib/conversation-state';
 
 export const WELCOME_CREDIT = 7_000;
 export const MESSAGE_CREDIT_COST = 1_000;
@@ -101,6 +102,15 @@ export async function ensureUserAccount(db: D1Database, viewer: Viewer) {
     throw new Error('Could not initialize the credit account consistently');
   }
 
+  await cleanupStaleMessages(db, viewer.id);
+
+  const account = await readCreditAccount(db, viewer.id);
+  if (!account) throw new Error('Credit account was not created');
+  return account;
+}
+
+export async function cleanupStaleMessages(db: D1Database, userId: string, characterId?: string) {
+  const now = Math.floor(Date.now() / 1000);
   const staleMessages = await db
     .prepare(
       `SELECT m.id
@@ -110,25 +120,22 @@ export async function ensureUserAccount(db: D1Database, viewer: Viewer) {
          AND m.role = 'user'
          AND m.status = 'processing'
          AND COALESCE(m.processing_updated_at, m.created_at) <= ?2
+         AND (?3 IS NULL OR c.character_id = ?3)
        ORDER BY m.created_at ASC
-       LIMIT 5`,
+       LIMIT ?4`,
     )
-    .bind(viewer.id, now - STALE_PROCESSING_SECONDS)
+    .bind(userId, now - STALE_PROCESSING_SECONDS, characterId ?? null, characterId ? 50 : 5)
     .all<{ id: string }>();
   for (const message of staleMessages.results) {
-    await refundMessageCharge(db, viewer.id, message.id, now - STALE_PROCESSING_SECONDS);
+    await refundMessageCharge(db, userId, message.id, now - STALE_PROCESSING_SECONDS);
   }
-
-  const account = await readCreditAccount(db, viewer.id);
-  if (!account) throw new Error('Credit account was not created');
-  return account;
 }
 
 export type ChargeMessageResult =
-  | { ok: true; balance: number }
+  | { ok: true; balance: number; conversationVersion: number }
   | {
       ok: false;
-      reason: 'conflict' | 'duplicate' | 'inactive' | 'insufficient';
+      reason: 'conflict' | 'duplicate' | 'inactive' | 'insufficient' | 'processing' | 'expired' | 'started';
       balance: number;
       status: string;
     };
@@ -143,6 +150,7 @@ export async function chargeAndSaveUserMessage({
   content,
   isNewConversation,
   messageKind = 'chat',
+  conversationVersion,
 }: {
   db: D1Database;
   viewer: Viewer;
@@ -153,6 +161,7 @@ export async function chargeAndSaveUserMessage({
   content: string;
   isNewConversation: boolean;
   messageKind?: 'chat' | 'character_card';
+  conversationVersion: number;
 }): Promise<ChargeMessageResult> {
   const chargeReference = `message_charge:${viewer.id}:${messageId}`;
   const existingCharge = await db
@@ -189,6 +198,7 @@ export async function chargeAndSaveUserMessage({
 
   const now = Math.floor(Date.now() / 1000);
   const ledgerId = crypto.randomUUID();
+  await ensureConversationState(db, viewer.id, characterId);
   const conversationGuard = isNewConversation
     ? `NOT EXISTS (SELECT 1 FROM conversations WHERE id = ?6)`
     : `EXISTS (
@@ -211,6 +221,15 @@ export async function chargeAndSaveUserMessage({
          )
          AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?5)
          AND ${conversationGuard}
+         AND EXISTS (
+           SELECT 1 FROM conversation_states
+           WHERE user_id = ?4 AND character_id = ?7 AND revision = ?9
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+           WHERE c.user_id = ?4 AND c.character_id = ?7
+             AND m.role = 'user' AND m.status = 'processing'
+         )
          AND (?8 != 'character_card' OR NOT EXISTS (
            SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
            WHERE c.user_id = ?4 AND c.character_id = ?7
@@ -226,6 +245,7 @@ export async function chargeAndSaveUserMessage({
       conversationId,
       characterId,
       messageKind,
+      conversationVersion,
     );
   const ledgerStatement = db
     .prepare(
@@ -303,12 +323,17 @@ export async function chargeAndSaveUserMessage({
       messageKind,
     );
 
-  const [chargeResult, ledgerResult, conversationResult, messageResult] =
+  const [chargeResult, ledgerResult, conversationResult, messageResult, versionResult] =
     await db.batch([
       chargeStatement,
       ledgerStatement,
       conversationStatement,
       messageStatement,
+      db.prepare(
+        `UPDATE conversation_states SET revision = revision + 1, last_mutation_id = ?1
+         WHERE user_id = ?2 AND character_id = ?3 AND revision = ?4
+           AND EXISTS (SELECT 1 FROM usage_ledger WHERE id = ?5 AND reference_id = ?6)`,
+      ).bind(messageId, viewer.id, characterId, conversationVersion, ledgerId, chargeReference),
     ]);
   const account = await readCreditAccount(db, viewer.id);
   if (!account) throw new Error('Credit account disappeared during charge');
@@ -317,11 +342,11 @@ export async function chargeAndSaveUserMessage({
     if (
       changed(ledgerResult) !== 1 ||
       changed(conversationResult) !== 1 ||
-      changed(messageResult) !== 1
+      changed(messageResult) !== 1 || changed(versionResult) !== 1
     ) {
       throw new Error('Message charge was not persisted consistently');
     }
-    return { ok: true, balance: account.balance };
+    return { ok: true, balance: account.balance, conversationVersion: conversationVersion + 1 };
   }
 
   const duplicate = await db
@@ -336,6 +361,15 @@ export async function chargeAndSaveUserMessage({
     )
     .bind(chargeReference, viewer.id, -MESSAGE_CREDIT_COST)
     .first<{ found: number }>();
+  const state = await db.prepare(
+    `SELECT revision,
+       EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+         WHERE c.user_id = ?1 AND c.character_id = ?2 AND m.status = 'processing') AS pending,
+       EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+         WHERE c.user_id = ?1 AND c.character_id = ?2 AND m.status = 'complete') AS started,
+       EXISTS (SELECT 1 FROM conversations WHERE id = ?3 AND user_id = ?1 AND character_id = ?2) AS present
+     FROM conversation_states WHERE user_id = ?1 AND character_id = ?2`,
+  ).bind(viewer.id, characterId, conversationId).first<{ revision: number; pending: number; started: number; present: number }>();
   return {
     ok: false,
     reason: duplicate
@@ -344,6 +378,9 @@ export async function chargeAndSaveUserMessage({
         ? 'inactive'
         : account.balance < MESSAGE_CREDIT_COST
           ? 'insufficient'
+          : state?.pending ? 'processing'
+          : !state || state.revision !== conversationVersion || (!isNewConversation && !state.present) ? 'expired'
+          : messageKind === 'character_card' && state.started ? 'started'
           : 'conflict',
     balance: account.balance,
     status: account.status,

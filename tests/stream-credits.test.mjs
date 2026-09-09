@@ -1,38 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { loadTs, root } from './load-ts.mjs';
+import { createDatabase } from './sqlite-db.mjs';
 
 const credits = loadTs(path.join(root, 'lib/credits.ts'));
 const { saveAssistantMessage } = loadTs(path.join(root, 'lib/chat-store.ts'));
-
-function createDatabase() {
-  const sqlite = new DatabaseSync(':memory:');
-  for (const file of readdirSync(path.join(root, 'drizzle')).filter((name) => name.endsWith('.sql')).sort()) {
-    sqlite.exec(readFileSync(path.join(root, 'drizzle', file), 'utf8'));
-  }
-  function prepare(sql) {
-    const stmt = sqlite.prepare(sql);
-    let bindings = {};
-    return {
-      bind(...values) { bindings = Object.fromEntries(values.map((value, index) => [`?${index + 1}`, value])); return this; },
-      async first() { return stmt.get(bindings) ?? null; },
-      async all() { return { results: stmt.all(bindings) }; },
-      async run() { return { meta: { changes: Number(stmt.run(bindings).changes) } }; },
-    };
-  }
-  return { sqlite, db: { prepare, async batch(statements) {
-    sqlite.exec('BEGIN');
-    try {
-      const result = [];
-      for (const stmt of statements) result.push(await stmt.run());
-      sqlite.exec('COMMIT');
-      return result;
-    } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
-  } } };
-}
 
 async function chargedFixture() {
   const fixture = createDatabase();
@@ -40,7 +13,7 @@ async function chargedFixture() {
   await credits.ensureUserAccount(fixture.db, viewer);
   const charge = await credits.chargeAndSaveUserMessage({ db: fixture.db, viewer,
     conversationId: 'conversation', characterId: 'museum', characterName: 'Guide',
-    messageId: 'question', content: 'Explain the exhibit.', isNewConversation: true,
+    messageId: 'question', content: 'Explain the exhibit.', isNewConversation: true, conversationVersion: 0,
   });
   assert.equal(charge.balance, 6000);
   return { ...fixture, viewer };
@@ -90,7 +63,7 @@ test('starting a character persists the exact card and rejects a competing openi
     await credits.ensureUserAccount(db, viewer);
     const card = '  Name: Guide\r\nRole: Museum guide.\n';
     const request = { db, viewer, conversationId: 'new-conversation', characterId: 'museum', characterName: 'Guide',
-      messageId: 'card-message', content: card, isNewConversation: true, messageKind: 'character_card' };
+      messageId: 'card-message', content: card, isNewConversation: true, messageKind: 'character_card', conversationVersion: 0 };
     assert.equal((await credits.chargeAndSaveUserMessage(request)).balance, 6000);
     const savedCard = sqlite.prepare('SELECT content, kind FROM messages').get();
     assert.equal(savedCard.content, card);

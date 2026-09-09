@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import {
   index,
   integer,
+  primaryKey,
   sqliteTable,
   text,
   uniqueIndex,
@@ -87,6 +88,18 @@ export const conversations = sqliteTable(
       table.characterId,
     ),
   ],
+);
+
+// Survives resets so requests from old pages cannot recreate a cleared session.
+export const conversationStates = sqliteTable(
+  'conversation_states',
+  {
+    userId: text('user_id').notNull(),
+    characterId: text('character_id').notNull(),
+    revision: integer('revision').notNull().default(0),
+    lastMutationId: text('last_mutation_id'),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.characterId] })],
 );
 
 export const messages = sqliteTable(

@@ -1,3 +1,6 @@
+import { ensureConversationState } from '@/lib/conversation-state';
+import { cleanupStaleMessages } from '@/lib/credits';
+
 export type StoredMessage = {
   id: string;
   role: 'assistant' | 'user';
@@ -123,7 +126,12 @@ export async function resetCharacterConversations(
   db: D1Database,
   userId: string,
   characterId: string,
+  conversationVersion: number,
+  expectedConversationId: string | null,
 ) {
+  await cleanupStaleMessages(db, userId, characterId);
+  await ensureConversationState(db, userId, characterId);
+  const mutationId = crypto.randomUUID();
   const processingGuard = `NOT EXISTS (
     SELECT 1
     FROM messages pending_message
@@ -134,7 +142,11 @@ export async function resetCharacterConversations(
       AND pending_message.role = 'user'
       AND pending_message.status = 'processing'
   )`;
-  const [pendingResult, messagesResult, conversationsResult] = await db.batch([
+  const mutationGuard = `EXISTS (
+    SELECT 1 FROM conversation_states WHERE user_id = ?1 AND character_id = ?2
+      AND last_mutation_id = ?3
+  )`;
+  const [pendingResult, claimResult, messagesResult, conversationsResult] = await db.batch([
     db
       .prepare(
         `SELECT EXISTS (
@@ -149,6 +161,13 @@ export async function resetCharacterConversations(
          ) AS hasProcessing`,
       )
       .bind(userId, characterId),
+    db.prepare(
+      `UPDATE conversation_states SET revision = revision + 1, last_mutation_id = ?5
+       WHERE user_id = ?1 AND character_id = ?2 AND revision = ?3
+         AND (SELECT id FROM conversations WHERE user_id = ?1 AND character_id = ?2
+           ORDER BY last_message_at DESC, created_at DESC, id DESC LIMIT 1) IS ?4
+         AND ${processingGuard}`,
+    ).bind(userId, characterId, conversationVersion, expectedConversationId, mutationId),
     db
       .prepare(
         `DELETE FROM messages
@@ -156,16 +175,16 @@ export async function resetCharacterConversations(
            SELECT id FROM conversations
            WHERE user_id = ?1 AND character_id = ?2
          )
-         AND ${processingGuard}`,
+         AND ${mutationGuard}`,
       )
-      .bind(userId, characterId),
+      .bind(userId, characterId, mutationId),
     db
       .prepare(
         `DELETE FROM conversations
          WHERE user_id = ?1 AND character_id = ?2
-           AND ${processingGuard}`,
+           AND ${mutationGuard}`,
       )
-      .bind(userId, characterId),
+      .bind(userId, characterId, mutationId),
   ]);
   const pendingRow = pendingResult.results?.[0] as
     | { hasProcessing?: number }
@@ -173,8 +192,32 @@ export async function resetCharacterConversations(
 
   return {
     hasProcessing: Number(pendingRow?.hasProcessing ?? 0) === 1,
+    expired: Number(claimResult.meta?.changes ?? 0) !== 1,
+    conversationVersion: conversationVersion + 1,
     deletedMessages: Number(messagesResult.meta?.changes ?? 0),
     deletedConversations: Number(conversationsResult.meta?.changes ?? 0),
+  };
+}
+
+export async function readConversationSnapshot(db: D1Database, userId: string, characterId: string) {
+  await ensureConversationState(db, userId, characterId);
+  const latest = `SELECT id FROM conversations WHERE user_id = ?1 AND character_id = ?2
+    ORDER BY last_message_at DESC, created_at DESC, id DESC LIMIT 1`;
+  // These reads share a D1 transaction: no mixing pre-reset messages with a post-reset version.
+  const [state, conversations, messages, pending] = await db.batch([
+    db.prepare('SELECT revision FROM conversation_states WHERE user_id = ?1 AND character_id = ?2').bind(userId, characterId),
+    db.prepare(latest).bind(userId, characterId),
+    db.prepare(`SELECT id, role, content, kind, created_at AS createdAt FROM messages
+      WHERE conversation_id = (${latest}) AND status = 'complete'
+      ORDER BY created_at ASC, rowid ASC`).bind(userId, characterId),
+    db.prepare(`SELECT EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+      WHERE c.user_id = ?1 AND c.character_id = ?2 AND m.role = 'user' AND m.status = 'processing') AS pending`).bind(userId, characterId),
+  ]);
+  return {
+    conversationVersion: Number((state.results[0] as { revision: number }).revision),
+    conversation: (conversations.results[0] as { id: string } | undefined) ?? null,
+    messages: (messages.results as StoredMessage[]).filter((message) => message.kind !== 'character_card'),
+    pending: Boolean((pending.results[0] as { pending: number }).pending),
   };
 }
 

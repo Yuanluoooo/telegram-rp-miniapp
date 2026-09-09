@@ -5,7 +5,7 @@ import { loadTs, root } from './load-ts.mjs';
 
 const { createLiveChatStream } = loadTs(path.join(root, 'lib/live-chat-stream.ts'));
 const { readChatEvents } = loadTs(path.join(root, 'lib/chat-events.ts'));
-const meta = { type: 'meta', conversationId: 'conversation', messageId: 'assistant', balance: 6000, messageCost: 1000 };
+const meta = { type: 'meta', conversationId: 'conversation', conversationVersion: 1, messageId: 'assistant', balance: 6000, messageCost: 1000 };
 function deferred() {
   let resolve;
   const promise = new Promise((resolvePromise) => { resolve = resolvePromise; });
@@ -42,7 +42,7 @@ test('HTTP route delivers real provider deltas before provider completion and do
       '@/lib/telegram-auth': { resolveViewer: async () => ({ id: 'viewer' }) },
       '@/lib/characters': { loadCharacter: async () => character },
       '@/lib/chat-store': {
-        findLatestConversation: async () => null, listMessages: async () => [],
+        readConversationSnapshot: async () => ({ conversation: null, messages: [], pending: false, conversationVersion: 0 }), listMessages: async () => [],
         saveAssistantMessage: async (reply) => { saveStarted = true; await saveGate.promise; saved = reply; },
       },
       '@/lib/credits': {
@@ -58,7 +58,7 @@ test('HTTP route delivers real provider deltas before provider completion and do
     };
     const { POST } = loadTs(path.join(root, 'app/api/chat/route.ts'), stubs);
     const response = await POST(new Request('https://app.test/api/chat', { method: 'POST',
-      body: JSON.stringify({ characterId: 'museum', mode: 'start', messageId: crypto.randomUUID() }),
+      body: JSON.stringify({ characterId: 'museum', mode: 'start', conversationVersion: 0, messageId: crypto.randomUUID() }),
     }));
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /text\/event-stream/);

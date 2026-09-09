@@ -1,4 +1,4 @@
-import { findLatestConversation, listMessages } from '@/lib/chat-store';
+import { readConversationSnapshot } from '@/lib/chat-store';
 import { loadCharacter } from '@/lib/characters';
 import { ensureUserAccount } from '@/lib/credits';
 import { getDatabase, getRuntimeConfig } from '@/lib/database';
@@ -45,16 +45,12 @@ export async function GET(request: Request) {
         { status: 404, headers },
       );
     }
-    const conversation = await findLatestConversation(
+    const snapshot = await readConversationSnapshot(
       db,
       viewer.id,
       characterId,
     );
-    if (!conversation) {
-      return Response.json({ conversation: null, messages: [] }, { headers });
-    }
-    const messages = await listMessages(db, conversation.id);
-    return Response.json({ conversation, messages: messages.filter((message) => message.kind !== 'character_card') }, { headers });
+    return Response.json(snapshot, { headers });
   } catch {
     return Response.json(
       { error: '读取会话失败，请稍后重试' },

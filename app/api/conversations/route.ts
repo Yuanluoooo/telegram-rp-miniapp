@@ -5,9 +5,12 @@ import {
 import { ensureUserAccount } from '@/lib/credits';
 import { getDatabase, getRuntimeConfig } from '@/lib/database';
 import { resolveViewer } from '@/lib/telegram-auth';
+import { isConversationVersion } from '@/lib/conversation-state';
 
 type ResetConversationRequest = {
   characterId?: string;
+  conversationVersion?: number;
+  conversationId?: string | null;
 };
 
 export async function GET(request: Request) {
@@ -65,9 +68,13 @@ export async function DELETE(request: Request) {
     return Response.json({ error: '请求格式不正确' }, { status: 400 });
   }
 
-  const characterId = body.characterId?.trim();
+  const characterId = typeof body.characterId === 'string' ? body.characterId.trim() : '';
   if (!characterId || characterId.length > 120) {
     return Response.json({ error: '角色不存在' }, { status: 404 });
+  }
+  if (!isConversationVersion(body.conversationVersion) ||
+      !(body.conversationId === null || (typeof body.conversationId === 'string' && body.conversationId.length > 0 && body.conversationId.length <= 120))) {
+    return Response.json({ code: 'CONVERSATION_EXPIRED', error: '会话状态已更新，请重新打开角色后再重置' }, { status: 409 });
   }
 
   const config = getRuntimeConfig();
@@ -102,17 +109,23 @@ export async function DELETE(request: Request) {
       db,
       viewer.id,
       characterId,
+      body.conversationVersion,
+      body.conversationId,
     );
     if (result.hasProcessing) {
       return Response.json(
-        { error: '角色正在回复，请等回复结束后再重置' },
+        { code: 'MESSAGE_PROCESSING', error: '角色正在回复，请等回复结束后再重置' },
         { status: 409, headers },
       );
+    }
+    if (result.expired) {
+      return Response.json({ code: 'CONVERSATION_EXPIRED', error: '会话已发生变化，本次没有删除任何对话，请刷新后确认' }, { status: 409, headers });
     }
 
     return Response.json(
       {
         ok: true,
+        conversationVersion: result.conversationVersion,
         deletedMessages: result.deletedMessages,
         deletedConversations: result.deletedConversations,
       },
