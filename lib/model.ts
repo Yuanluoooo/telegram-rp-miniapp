@@ -51,10 +51,7 @@ export async function generateCharacterReply(
         messages: [
            {
              role: 'system',
-             content: `${GLOBAL_SYSTEM_PROMPT}
-
-          【当前角色资料】
-          ${character.systemPrompt}`,
+             content: `${GLOBAL_SYSTEM_PROMPT}`,
             },
            ...recentHistory,
            { role: 'user', content: userMessage },
