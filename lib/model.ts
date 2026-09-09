@@ -62,6 +62,7 @@ export async function generateCharacterReply(
             thinking: {
               type: 'enabled',
             },
+             max_tokens: 8192,
       }),
     },
   );
