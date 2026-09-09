@@ -50,7 +50,7 @@ export async function generateCharacterReply(
         model: config.modelName,
         messages: [
            {
-             role: 'system',
+             
              content: `${GLOBAL_SYSTEM_PROMPT}`,
             },
            ...recentHistory,
