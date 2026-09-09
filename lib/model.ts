@@ -1,8 +1,9 @@
 import { createDeepSeek } from '@ai-sdk/deepseek';
-import { streamText, type ModelMessage } from 'ai';
+import { streamText } from 'ai';
 
 import type { CharacterProfile } from '@/lib/characters';
 import type { StoredMessage } from '@/lib/chat-store';
+import { buildChatboxMessages } from '@/lib/chatbox-request';
 import { getRuntimeConfig } from '@/lib/database';
 import { GLOBAL_SYSTEM_PROMPT } from '@/lib/system-prompt';
 
@@ -51,24 +52,15 @@ export async function generateCharacterReply(
     baseURL: config.modelBaseUrl.replace(/\/$/, ''),
   });
 
-  const conversationHistory: ModelMessage[] = history.map((message) => ({
-    role: message.role,
-    content: message.content,
-  }));
-
   const result = streamText({
     model: deepseek.chat(config.modelName),
-    messages: [
-      {
-        role: 'system',
-        content: buildSystemPrompt(character),
-      },
-      ...conversationHistory,
-      {
-        role: 'user',
-        content: userMessage,
-      },
-    ],
+    messages: buildChatboxMessages({
+      systemPrompt: buildSystemPrompt(character),
+      greeting: character.greeting,
+      history,
+      userMessage,
+      model: config.modelName,
+    }),
     maxRetries: 0,
   });
 
