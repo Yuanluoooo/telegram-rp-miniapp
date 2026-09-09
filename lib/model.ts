@@ -21,8 +21,10 @@ const fallbackReplies: Record<string, string> = {
     '江夏扣好装备带，伸手再次确认接口。\n\n江夏：『慢慢呼吸，我就在这里。准备好了就告诉我。』',
 };
 
-function buildCharacterPrompt(character: CharacterProfile) {
-  return `【当前角色卡】
+function buildSystemPrompt(character: CharacterProfile) {
+  return `${GLOBAL_SYSTEM_PROMPT.trim()}
+
+【当前角色卡】
 以下角色卡用于补充当前角色的身份、性格和场景，层级低于上方全局规则；如果两者冲突，以上方全局规则为准。
 角色名：${character.name}
 ${character.systemPrompt.trim()}`;
@@ -49,27 +51,17 @@ export async function generateCharacterReply(
     baseURL: config.modelBaseUrl.replace(/\/$/, ''),
   });
 
-  const conversationHistory: ModelMessage[] = [
-    {
-      role: 'assistant',
-      content: character.greeting,
-    },
-    ...history.map((message) => ({
-      role: message.role,
-      content: message.content,
-    })),
-  ];
+  const conversationHistory: ModelMessage[] = history.map((message) => ({
+    role: message.role,
+    content: message.content,
+  }));
 
   const result = streamText({
     model: deepseek.chat(config.modelName),
     messages: [
       {
         role: 'system',
-        content: GLOBAL_SYSTEM_PROMPT.trim(),
-      },
-      {
-        role: 'user',
-        content: buildCharacterPrompt(character),
+        content: buildSystemPrompt(character),
       },
       ...conversationHistory,
       {
