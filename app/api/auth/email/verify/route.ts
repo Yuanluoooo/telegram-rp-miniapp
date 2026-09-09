@@ -13,6 +13,6 @@ export async function POST(request: Request) {
     if (!viewer) throw new AuthError('登录失败，请重新获取验证码', 503);
     // Existing idempotent welcome-credit logic is shared with Telegram accounts.
     await ensureUserAccount(db, viewer);
-    return Response.json({ ok: true }, { headers: { 'Cache-Control': 'no-store', 'Set-Cookie': cookie } });
+    return Response.json({ ok: true, userId: viewer.id }, { headers: { 'Cache-Control': 'no-store', 'Set-Cookie': cookie } });
   } catch (error) { return authFailure(error); }
 }

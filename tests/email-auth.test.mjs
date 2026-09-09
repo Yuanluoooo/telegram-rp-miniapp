@@ -185,7 +185,16 @@ test('auth routes enforce origin and JSON size; verification sets cookie and bon
   const response = await verify(request('/api/auth/email/verify', { body }));
   assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.match(response.headers.get('set-cookie'), /^__Host-muyu_session=[0-9a-f]{64};/);
-  assert.deepEqual(await response.json(), { ok: true });
+  const verified = await response.json();
+  assert.deepEqual(verified, { ok: true, userId: f.sqlite.prepare('SELECT id FROM users').get().id });
+  const cookie = response.headers.get('set-cookie').split(';')[0];
+  const session = await route(f, 'app/api/auth/session/route.ts').GET(request('/api/auth/session', {
+    method: 'GET', extra: { Cookie: cookie },
+  }));
+  const sessionBody = await session.json();
+  assert.equal(sessionBody.authenticated, true);
+  assert.equal(sessionBody.viewer.id, verified.userId);
+  assert.equal(sessionBody.viewer.authMethod, 'email');
   assert.equal(f.sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 7000);
   const replay = await verify(request('/api/auth/email/verify', { body }));
   assert.equal(replay.status, 400); assert.equal(replay.headers.get('set-cookie'), null);

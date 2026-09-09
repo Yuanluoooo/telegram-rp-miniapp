@@ -11,6 +11,7 @@ export function EmailLogin() {
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [requestId, setRequestId] = useState('');
+  const [verifiedUserId, setVerifiedUserId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [cooldown, setCooldown] = useState(0);
@@ -38,6 +39,7 @@ export function EmailLogin() {
       if (!data.requestId) throw new Error('验证码发送状态异常，请稍后重试');
       setEmail(email.trim().toLowerCase());
       setRequestId(data.requestId);
+      setVerifiedUserId(null);
       setCode('');
       setCooldown(data.retryAfter || 60);
     } catch (error) {
@@ -51,13 +53,33 @@ export function EmailLogin() {
     setBusy(true);
     setError('');
     try {
-      const response = await fetch('/api/auth/email/verify', {
-        method: 'POST', credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestId, code }), signal: AbortSignal.timeout(20_000),
+      let expectedUserId = verifiedUserId;
+      if (!expectedUserId) {
+        const response = await fetch('/api/auth/email/verify', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId, code }), signal: AbortSignal.timeout(20_000),
+        });
+        const data = await response.json() as { ok?: boolean; userId?: string; error?: string };
+        if (!response.ok || !data.ok || !data.userId) throw new Error(data.error || '验证失败，请重新获取验证码');
+        expectedUserId = data.userId;
+        setVerifiedUserId(expectedUserId);
+      }
+      // A successful OTP response alone does not prove the browser stored its
+      // HttpOnly cookie. Confirm through a separate authenticated round trip.
+      const sessionResponse = await fetch('/api/auth/session', {
+        credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15_000),
       });
-      const data = await response.json() as { error?: string };
-      if (!response.ok) throw new Error(data.error || '验证失败，请重新获取验证码');
+      if (!sessionResponse.ok) throw new Error('验证码已通过，但登录状态确认失败，请点击重新确认登录');
+      const session = await sessionResponse.json() as {
+        authenticated?: boolean; viewer?: { id?: string; authMethod?: string } | null;
+      };
+      if (!session.authenticated || !session.viewer) {
+        throw new Error('验证码已通过，但浏览器未保存登录状态。请允许本站 Cookie，并通过 https://muyu.bar/login 重新获取验证码登录。');
+      }
+      if (session.viewer.id !== expectedUserId || session.viewer.authMethod !== 'email') {
+        throw new Error('当前浏览器账号已切换，请重新获取验证码登录');
+      }
       window.location.replace('/');
     } catch (error) {
       setError(error instanceof Error && error.name !== 'TimeoutError' ? error.message : '验证超时，请稍后重试');
@@ -93,11 +115,11 @@ export function EmailLogin() {
               </div>
             )}
             {error && <p role="alert" className="text-sm leading-6 text-red-300">{error}</p>}
-            <Button type="submit" className="h-12 w-full bg-[#ffbc9b] text-base text-[#17111a] hover:bg-[#ffd0b9]" disabled={busy || (requestId ? code.length !== 6 : !email || cooldown > 0)}>
-              {busy ? '请稍候…' : requestId ? '验证并登录' : cooldown > 0 ? `${cooldown} 秒后重试` : '发送验证码'}
+            <Button type="submit" className="h-12 w-full bg-[#ffbc9b] text-base text-[#17111a] hover:bg-[#ffd0b9]" disabled={busy || (requestId ? !verifiedUserId && code.length !== 6 : !email || cooldown > 0)}>
+              {busy ? '请稍候…' : verifiedUserId ? '重新确认登录' : requestId ? '验证并登录' : cooldown > 0 ? `${cooldown} 秒后重试` : '发送验证码'}
             </Button>
             {requestId && <div className="flex flex-wrap justify-between gap-3 text-sm">
-              <button type="button" className="py-2 text-white/60 disabled:opacity-40" disabled={busy} onClick={() => { setRequestId(''); setCode(''); setError(''); }}>换一个邮箱</button>
+              <button type="button" className="py-2 text-white/60 disabled:opacity-40" disabled={busy} onClick={() => { setRequestId(''); setVerifiedUserId(null); setCode(''); setError(''); }}>换一个邮箱</button>
               <button type="button" className="py-2 text-[#ffbc9b] disabled:opacity-40" disabled={busy || cooldown > 0} onClick={requestCode}>{cooldown > 0 ? `${cooldown} 秒后重新发送` : '重新发送验证码'}</button>
             </div>}
           </form>
