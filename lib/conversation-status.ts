@@ -11,7 +11,8 @@ type StatusRow = {
 export async function readConversationStatus(db: D1Database, viewer: Viewer, characterId: string) {
   const read = () => db.prepare(
     `SELECT u.status, u.credit_balance AS balance,
-       EXISTS (SELECT 1 FROM characters WHERE id = ?2 AND status = 'published') AS published,
+       (EXISTS (SELECT 1 FROM characters WHERE id = ?2 AND status = 'published')
+         OR EXISTS (SELECT 1 FROM custom_characters WHERE id = ?2 AND user_id = ?1)) AS published,
        COALESCE((SELECT revision FROM conversation_states WHERE user_id = ?1 AND character_id = ?2), 0) AS conversationVersion,
        m.id AS pendingId, m.created_at AS pendingSince,
        COALESCE(m.processing_updated_at, m.created_at) AS lastProgressAt

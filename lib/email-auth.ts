@@ -63,10 +63,10 @@ export function isSameOrigin(request: Request) {
   return origin === new URL(request.url).origin && request.headers.get('sec-fetch-site') !== 'cross-site';
 }
 
-export async function readAuthJson(request: Request): Promise<Record<string, unknown>> {
+export async function readAuthJson(request: Request, maxBytes = 2_048): Promise<Record<string, unknown>> {
   if (!isSameOrigin(request)) throw new AuthError('请从本站页面发起请求', 403);
   if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) throw new AuthError('请求格式不正确', 415);
-  if (Number(request.headers.get('content-length') || 0) > 2_048) throw new AuthError('请求过大', 413);
+  if (Number(request.headers.get('content-length') || 0) > maxBytes) throw new AuthError('请求过大', 413);
   const reader = request.body?.getReader();
   if (!reader) throw new AuthError('请求格式不正确');
   const decoder = new TextDecoder();
@@ -77,7 +77,7 @@ export async function readAuthJson(request: Request): Promise<Record<string, unk
       const { value, done } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > 2_048) { await reader.cancel(); throw new AuthError('请求过大', 413); }
+      if (size > maxBytes) { void reader.cancel().catch(() => undefined); throw new AuthError('请求过大', 413); }
       text += decoder.decode(value, { stream: true });
     }
     text += decoder.decode();

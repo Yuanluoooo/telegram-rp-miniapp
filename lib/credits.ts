@@ -152,6 +152,7 @@ export async function chargeAndSaveUserMessage({
   isNewConversation,
   messageKind = 'chat',
   conversationVersion,
+  customCharacterVersion,
 }: {
   db: D1Database;
   viewer: Viewer;
@@ -163,6 +164,7 @@ export async function chargeAndSaveUserMessage({
   isNewConversation: boolean;
   messageKind?: 'chat' | 'character_card';
   conversationVersion: number;
+  customCharacterVersion?: number;
 }): Promise<ChargeMessageResult> {
   const chargeReference = `message_charge:${viewer.id}:${messageId}`;
   const existingCharge = await db
@@ -222,6 +224,9 @@ export async function chargeAndSaveUserMessage({
          )
          AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?5)
          AND ${conversationGuard}
+         AND (substr(?7, 1, 7) != 'custom:' OR EXISTS (
+           SELECT 1 FROM custom_characters WHERE id = ?7 AND user_id = ?4 AND version = ?10
+         ))
          AND EXISTS (
            SELECT 1 FROM conversation_states
            WHERE user_id = ?4 AND character_id = ?7 AND revision = ?9
@@ -247,6 +252,7 @@ export async function chargeAndSaveUserMessage({
       characterId,
       messageKind,
       conversationVersion,
+      customCharacterVersion ?? null,
     );
   const ledgerStatement = db
     .prepare(

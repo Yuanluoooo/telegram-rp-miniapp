@@ -506,7 +506,7 @@ button {
   height: calc(
     70px + var(--tg-content-safe-area-inset-bottom, env(safe-area-inset-bottom))
   );
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   align-items: start;
   padding: 9px 16px
     var(--tg-content-safe-area-inset-bottom, env(safe-area-inset-bottom));
@@ -523,6 +523,14 @@ button {
   padding: calc(28px + var(--tg-content-safe-area-inset-top, env(safe-area-inset-top)))
     22px calc(100px + var(--tg-content-safe-area-inset-bottom, env(safe-area-inset-bottom)));
 }
+
+.custom-role-card { border: 1px dashed rgb(255 188 155 / 35%); border-radius: 20px; padding: 20px; background: rgb(240 161 126 / 5%); }
+.custom-role-heading { display: flex; align-items: center; gap: 14px; }
+.custom-role-icon { display: grid; flex: 0 0 44px; width: 44px; height: 44px; place-items: center; border-radius: 14px; background: rgb(240 161 126 / 12%); color: var(--primary); }
+.custom-role-heading h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
+.custom-role-heading p { margin-top: 5px; font-size: 14px; line-height: 1.6; color: var(--muted-foreground); }
+.custom-role-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+.custom-role-actions button { min-height: 44px; font-size: 14px; }
 
 .inbox-header, .inbox-row-heading {
   display: flex;

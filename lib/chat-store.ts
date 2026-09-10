@@ -68,8 +68,8 @@ export async function listRecentConversations(
        SELECT
          recent_conversation.id AS conversationId,
          recent_conversation.character_id AS characterId,
-         COALESCE(character.name, '已下架角色') AS characterName,
-         COALESCE(character.status = 'published', 0) AS available,
+         COALESCE(character.name, custom.name, '已下架角色') AS characterName,
+         (COALESCE(character.status = 'published', 0) OR custom.id IS NOT NULL) AS available,
          pending_message.rowid IS NOT NULL AS pending,
          COALESCE(latest_message.role, 'assistant') AS lastMessageRole,
          substr(
@@ -88,6 +88,8 @@ export async function listRecentConversations(
        FROM ranked_conversations recent_conversation
        LEFT JOIN characters character
          ON character.id = recent_conversation.character_id
+       LEFT JOIN custom_characters custom
+         ON custom.id = recent_conversation.character_id AND custom.user_id = ?1
        LEFT JOIN messages latest_message
          ON latest_message.rowid = (
            SELECT candidate_message.rowid

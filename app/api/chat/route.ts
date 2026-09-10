@@ -81,7 +81,7 @@ export async function POST(request: Request) {
     if (account.status !== 'active') {
       return Response.json({ error: '当前账号已暂停使用' }, { status: 403 });
     }
-    character = await loadCharacter(db, characterId);
+    character = await loadCharacter(db, characterId, viewer.id);
   } catch {
     return Response.json(
       { error: '暂时无法确认账号或角色状态，请稍后重试' },
@@ -129,6 +129,7 @@ export async function POST(request: Request) {
       conversationId,
       characterId: character.id,
       characterName: character.name,
+      customCharacterVersion: character.customVersion,
       messageId: userMessageId,
       content: modelInput,
       messageKind: isOpening ? 'character_card' : 'chat',

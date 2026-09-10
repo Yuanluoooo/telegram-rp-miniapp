@@ -1,3 +1,5 @@
+import { readCustomCharacter, customCharacterProfile } from './custom-character';
+
 export type CharacterProfile = {
   id: string;
   name: string;
@@ -9,6 +11,7 @@ export type CharacterProfile = {
   monogram: string;
   chats: string;
   tags: string[];
+  customVersion?: number;
 };
 
 export type PublicCharacterProfile = Omit<CharacterProfile, 'systemPrompt'>;
@@ -546,7 +549,12 @@ export async function loadPublishedCharacters(db: D1Database) {
     .map(publicCharacter);
 }
 
-export async function loadCharacter(db: D1Database, id: string) {
+export async function loadCharacter(db: D1Database, id: string, userId?: string) {
+  if (id.startsWith('custom:')) {
+    if (!userId) return undefined;
+    const card = await readCustomCharacter(db, userId);
+    return card?.id === id ? customCharacterProfile(card) : undefined;
+  }
   let row = await db
     .prepare(`${CHARACTER_SELECT} WHERE id = ?1 LIMIT 1`)
     .bind(id)

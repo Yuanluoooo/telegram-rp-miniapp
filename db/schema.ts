@@ -95,6 +95,17 @@ export const characters = sqliteTable(
   (table) => [uniqueIndex('characters_slug_unique').on(table.slug)],
 );
 
+// One private, editable card per account; never part of the public catalogue.
+export const customCharacters = sqliteTable('custom_characters', {
+  userId: text('user_id').primaryKey(),
+  id: text('id').notNull().unique(),
+  name: text('name').notNull(),
+  systemPrompt: text('system_prompt').notNull(),
+  version: integer('version').notNull().default(0),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
 export const conversations = sqliteTable(
   'conversations',
   {

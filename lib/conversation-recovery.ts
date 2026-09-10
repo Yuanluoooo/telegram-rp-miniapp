@@ -1,6 +1,7 @@
 // Bound both headers and body reads. A hung refresh must not hold the polling
 // loop forever, including when the WebView does not promptly honor abort.
-export async function fetchConversationJson<T>(url: string, init: RequestInit, timeoutMs = 20_000): Promise<T> {
+export async function fetchConversationJson<T>(url: string, init: RequestInit, timeoutMs = 20_000,
+  errors?: { fallback: string; timeout: string; readServerError?: boolean }): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
   try {
@@ -8,12 +9,16 @@ export async function fetchConversationJson<T>(url: string, init: RequestInit, t
       (async () => {
         const response = await fetch(url, { ...init, cache: 'no-store', signal: controller.signal });
         if (response.status === 401) throw new Error('登录已失效，请重新登录；TG 用户请从机器人重新打开');
-        if (!response.ok) throw new Error(`读取会话失败（${response.status}），请刷新重试`);
+        if (!response.ok) {
+          const body = errors?.readServerError ? await readChatError(response) : null;
+          const message = typeof body?.error === 'string' && body.error.length <= 500 ? body.error : null;
+          throw new Error(message || errors?.fallback || `读取会话失败（${response.status}），请刷新重试`);
+        }
         return await response.json() as T;
       })(),
       new Promise<never>((_, reject) => { timer = setTimeout(() => {
         controller.abort();
-        reject(new Error('会话刷新超时，正在重试；请检查网络连接'));
+        reject(new Error(errors?.timeout || '会话刷新超时，正在重试；请检查网络连接'));
       }, timeoutMs); }),
     ]);
   } finally { clearTimeout(timer!); }

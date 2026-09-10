@@ -43,6 +43,8 @@ function harness({ authState = 'email', characters: suppliedCharacters, pollingM
       return { ...recovery, startConversationPolling: (refresh, interval) => recovery.startConversationPolling(refresh, pollingMs ?? interval) };
     }
     if (specifier === '@/lib/conversation-display') return loadTs(path.join(root, 'lib/conversation-display.ts'));
+    if (specifier === '@/lib/custom-character-profile') return loadTs(path.join(root, 'lib/custom-character-profile.ts'));
+    if (specifier === '@/lib/custom-character-client') return loadTs(path.join(root, 'lib/custom-character-client.ts'));
     if (specifier === '@/lib/telegram-client') return { getTelegramHeaders: () => ({}), prepareTelegram: async () => undefined };
     if (specifier === 'next/image') return { default: 'Image' };
     return components;
@@ -80,6 +82,46 @@ function textContent(tree) {
   return textContent(tree.props?.children);
 }
 
+test('custom entry replaces Recent, opens a blank editor, and saved private role works from discover and inbox', async (t) => {
+  const previousWindow = globalThis.window;
+  globalThis.window = {}; t.after(() => { globalThis.window = previousWindow; });
+  const calls = [];
+  const card = { id: 'custom:synthetic', name: '向导', systemPrompt: 'Synthetic private card', version: 0, updatedAt: 1 };
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    if (url === '/api/characters/custom') return Response.json({ character: null });
+    if (url === '/api/conversations') return Response.json({ conversations: [{ characterId: card.id, characterName: card.name,
+      conversationId: 'c1', lastMessage: '欢迎参观', lastMessageAt: 200, lastMessageRole: 'assistant', available: true, pending: false }] });
+    return Response.json(snapshot());
+  });
+  const h = harness();
+  assert.ok(!h.nodes(h.render()).some(n => n.props?.label === '最近'));
+  h.nodes(h.render()).find(n => n.type === 'button' && n.props?.['aria-label'] === '自定义角色').props.onClick(); await tick();
+  const editor = h.nodes(h.render()).find(n => n.type === 'CustomCharacterEditor');
+  assert.equal(editor.props.status, 'ready'); assert.equal(editor.props.character, null);
+  editor.props.onSaved(card); await tick();
+  assert.ok(calls.includes('/api/conversations/latest?characterId=custom%3Asynthetic'));
+  assert.ok(input(h)); assert.ok(textContent(h.render()).includes(card.name));
+  h.nodes(h.render()).find(n => n.props?.['aria-label'] === '返回角色大厅').props.onClick();
+  assert.ok(textContent(h.render()).includes('你的专属角色 · 仅自己可见'));
+  openInbox(h); await refreshInbox(h);
+  const inboxRole = h.nodes(h.render()).find(n => n.props?.['aria-label'] === `继续与${card.name}的对话`);
+  assert.equal(inboxRole.props.disabled, false); inboxRole.props.onClick(); await tick();
+  assert.ok(input(h));
+  assert.equal(calls.some(url => url === '/api/chat'), false);
+});
+
+test('guest custom entry requests login without fetching or saving private cards', async (t) => {
+  const previousWindow = globalThis.window, locations = [];
+  globalThis.window = { location: { assign: url => locations.push(url) } };
+  t.after(() => { globalThis.window = previousWindow; });
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('guest must not call private APIs'); });
+  const h = harness({ authState: 'guest' });
+  h.nodes(h.render()).find(n => n.type === 'button' && n.props?.['aria-label'] === '自定义角色').props.onClick();
+  assert.deepEqual(locations, ['/login']);
+  assert.ok(!h.nodes(h.render()).some(n => n.type === 'CustomCharacterEditor'));
+});
+
 test('messages tab loads real roles, searches previews, opens the selected role and returns to the inbox', async () => {
   const previousFetch = globalThis.fetch, previousWindow = globalThis.window;
   const base = harness().character;
@@ -109,8 +151,7 @@ test('messages tab loads real roles, searches previews, opens the selected role 
     h.nodes(h.render()).find(n => n.props?.['aria-label'] === '返回消息列表').props.onClick();
     assert.ok(h.nodes(h.render()).some(n => n.props?.['aria-label'] === '已聊角色'));
     assert.equal(h.nodes(h.render()).find(n => n.props?.['aria-label'] === '搜索对话').props.value, 'BLUE');
-    openInbox(h, '最近');
-    assert.ok(textContent(h.render()).includes('最近的故事'));
+    assert.ok(!h.nodes(h.render()).some(n => n.props?.label === '最近'));
     assert.ok(!h.nodes(h.render()).some(n => n.props?.className === 'overlay-panel'));
   } finally { globalThis.fetch = previousFetch; globalThis.window = previousWindow; }
 });
