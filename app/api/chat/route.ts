@@ -204,6 +204,9 @@ export async function POST(request: Request) {
     }),
     refund: () => refundMessageCharge(db, viewer.id, userMessageId),
     heartbeat: () => touchProcessingMessage(db, viewer.id, userMessageId),
+    // Only diagnostic codes and an opaque request ID; never log chat text,
+    // reasoning, provider error bodies, account credentials or prompts.
+    onFailure: (reason) => console.warn('chat_stream_failure', { messageId: userMessageId, reason }),
   });
   // Keep save/refund alive if the client closes its response stream.
   waitUntil(completion);

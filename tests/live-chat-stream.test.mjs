@@ -190,3 +190,73 @@ test('client parser handles UTF-8 split across bytes and rejects truncated compl
   } });
   await assert.rejects(collect(truncated), /连接中断/);
 });
+
+test('one transient renewal failure does not abort healthy generation', { timeout: 3000 }, async () => {
+  let attempts = 0, interval;
+  const renewed = deferred();
+  const result = createLiveChatStream({ meta, heartbeatMs: 5, heartbeatTimeoutMs: 15, leaseTimeoutMs: 500,
+    heartbeat: async () => { if (++attempts === 1) throw new Error('transient D1 failure'); renewed.resolve(); return true; },
+    generate: async (emit, _signal, progress) => { interval = setInterval(() => progress(), 5); await renewed.promise;
+      emit({ type: 'delta', text: 'Complete reply.' }); return { content: 'Complete reply.', model: 'fixture' }; },
+    save: async () => {}, refund: async () => assert.fail('healthy generation must not refund'),
+  });
+  try { assert.equal((await collect(result.stream)).at(-1).type, 'done'); assert.ok(attempts >= 2); }
+  finally { clearInterval(interval); await result.completion; }
+});
+
+test('hung renewals retry within a finite lease budget instead of blocking forever', { timeout: 3000 }, async () => {
+  let attempts = 0, progressTimer;
+  const reasons = [];
+  const result = createLiveChatStream({ meta, heartbeatMs: 5, heartbeatTimeoutMs: 10, leaseTimeoutMs: 100, idleTimeoutMs: 500,
+    heartbeat: () => { attempts++; return new Promise(() => {}); },
+    generate: (_emit, _signal, progress) => new Promise(() => { progressTimer = setInterval(() => progress(), 5); }),
+    save: async () => assert.fail('lost lease cannot save'), refund: async () => 7000, onFailure: code => reasons.push(code),
+  });
+  try {
+    assert.equal((await collect(result.stream)).at(-1).refunded, true);
+    assert.ok(attempts >= 2); assert.ok(reasons.includes('heartbeat_unavailable'));
+  } finally { clearInterval(progressTimer); await result.completion; }
+});
+
+test('confirmed lease loss aborts promptly and aborts the provider transport', { timeout: 3000 }, async () => {
+  let signal;
+  const reasons = [];
+  const result = createLiveChatStream({ meta, heartbeatMs: 5, heartbeat: async () => false,
+    generate: (_emit, value) => { signal = value; return new Promise(() => {}); },
+    save: async () => assert.fail('lost lease cannot save'), refund: async () => 7000, onFailure: code => reasons.push(code),
+  });
+  assert.equal((await collect(result.stream)).at(-1).refunded, true);
+  assert.equal(signal.aborted, true); assert.deepEqual(reasons, ['processing_lease_lost']);
+});
+
+test('provider failure stops transport and lease renewal before retrying an idempotent refund', async () => {
+  let signal, attempts = 0;
+  const result = createLiveChatStream({ meta,
+    generate: async (emit, value) => { signal = value; emit({ type: 'delta', text: 'Partial' }); throw new Error('private provider payload'); },
+    save: async () => assert.fail('partial cannot save'),
+    refund: async () => { assert.equal(signal.aborted, true); if (++attempts === 1) throw new Error('transient'); return 7000; },
+    onFailure: reason => assert.equal(reason, 'provider_stream_failed'),
+  });
+  assert.equal((await collect(result.stream)).at(-1).refunded, true); assert.equal(attempts, 2);
+});
+
+test('disconnect while a complete reply is committing does not race it against a refund', { timeout: 3000 }, async () => {
+  const gate = deferred(), saving = deferred();
+  let saved = false;
+  const result = createLiveChatStream({ meta,
+    generate: async () => ({ content: 'Complete', model: 'fixture' }),
+    save: async () => { saving.resolve(); await gate.promise; saved = true; },
+    refund: async () => assert.fail('disconnect must not interrupt a complete reply commit'),
+  });
+  const reader = result.stream.getReader(); await reader.read(); await saving.promise;
+  const cancel = reader.cancel(); gate.resolve(); await cancel; await result.completion;
+  assert.equal(saved, true);
+});
+
+test('a hung save is bounded so it cannot keep processing alive until the generation deadline', { timeout: 1000 }, async () => {
+  const result = createLiveChatStream({ meta, saveTimeoutMs: 10,
+    generate: async () => ({ content: 'Complete', model: 'fixture' }), save: () => new Promise(() => {}),
+    refund: async () => 7000,
+  });
+  assert.equal((await collect(result.stream)).at(-1).refunded, true);
+});

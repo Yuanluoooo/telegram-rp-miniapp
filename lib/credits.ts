@@ -477,9 +477,10 @@ export async function refundMessageCharge(
 }
 
 export async function touchProcessingMessage(db: D1Database, userId: string, messageId: string) {
-  await db.prepare(
+  const result = await db.prepare(
     `UPDATE messages SET processing_updated_at = ?1
      WHERE id = ?2 AND role = 'user' AND status = 'processing'
        AND conversation_id IN (SELECT id FROM conversations WHERE user_id = ?3)`,
   ).bind(Math.floor(Date.now() / 1000), messageId, userId).run();
+  return changed(result) === 1;
 }

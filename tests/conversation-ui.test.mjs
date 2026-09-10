@@ -8,8 +8,9 @@ import { loadTs, root } from './load-ts.mjs';
 
 // A hook/element harness exercises the real handlers without a browser, network,
 // mounting side effects (Telegram, account APIs), or an extra test dependency.
-function harness({ authState = 'email', characters: suppliedCharacters } = {}) {
+function harness({ authState = 'email', characters: suppliedCharacters, pollingMs } = {}) {
   let cursor = 0;
+  let recoveryEffect;
   const slots = [];
   const react = {
     useState(initial) {
@@ -21,7 +22,11 @@ function harness({ authState = 'email', characters: suppliedCharacters } = {}) {
     useRef(initial) { const index = cursor++; return slots[index] ??= { current: initial }; },
     useCallback(callback) { cursor++; return callback; },
     useMemo(callback) { cursor++; return callback(); },
-    useEffect() { cursor++; },
+    useEffect(callback) {
+      cursor++;
+      // Opt in to the real recovery effect; unrelated auth/TG effects stay off.
+      if (callback.toString().includes('startConversationPolling')) recoveryEffect = callback;
+    },
   };
   const jsx = (type, props) => ({ type, props });
   const source = ts.transpileModule(readFileSync(path.join(root, 'app/roleplay-app.tsx'), 'utf8'), {
@@ -33,7 +38,10 @@ function harness({ authState = 'email', characters: suppliedCharacters } = {}) {
     if (specifier === 'react') return react;
     if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
     if (specifier === '@/lib/chat-events') return loadTs(path.join(root, 'lib/chat-events.ts'));
-    if (specifier === '@/lib/conversation-recovery') return loadTs(path.join(root, 'lib/conversation-recovery.ts'));
+    if (specifier === '@/lib/conversation-recovery') {
+      const recovery = loadTs(path.join(root, 'lib/conversation-recovery.ts'));
+      return { ...recovery, startConversationPolling: (refresh, interval) => recovery.startConversationPolling(refresh, pollingMs ?? interval) };
+    }
     if (specifier === '@/lib/conversation-display') return loadTs(path.join(root, 'lib/conversation-display.ts'));
     if (specifier === '@/lib/telegram-client') return { getTelegramHeaders: () => ({}), prepareTelegram: async () => undefined };
     if (specifier === 'next/image') return { default: 'Image' };
@@ -46,7 +54,7 @@ function harness({ authState = 'email', characters: suppliedCharacters } = {}) {
     if (Array.isArray(tree)) return tree.flatMap(nodes);
     return [tree, ...nodes(tree.props?.children)];
   }
-  return { render, nodes, character };
+  return { render, nodes, character, startRecovery: () => { render(); assert.ok(recoveryEffect); return recoveryEffect(); } };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const snapshot = (overrides = {}) => ({ conversation: { id: 'c1' }, conversationVersion: 1, pending: false,
@@ -246,5 +254,79 @@ test('a failed snapshot load blocks sending rather than using cached conversatio
     const h = harness(); await enter(h);
     assert.equal(input(h).props.disabled, true);
     assert.ok(h.nodes(h.render()).some(n => n.props?.children === '刷新会话'));
+  } finally { globalThis.fetch = originalFetch; globalThis.window = originalWindow; }
+});
+
+test('a killed streaming request is automatically settled and unlocked without a new model request', { timeout: 3000 }, async () => {
+  const originalFetch = globalThis.fetch, originalWindow = globalThis.window;
+  let controller, sent, posts = 0, cancellations = 0, pending = false, settled = false, stop;
+  globalThis.window = {};
+  globalThis.fetch = async (url, init) => {
+    if (url === '/api/chat') {
+      posts++; sent = JSON.parse(init.body); pending = true;
+      return new Response(new ReadableStream({ start(c) { controller = c; } }));
+    }
+    if (url === '/api/chat/cancel') {
+      assert.deepEqual(JSON.parse(init.body), { characterId: 'guide', messageId: sent.messageId });
+      assert.equal(init.credentials, 'include');
+      if (++cancellations === 1) return Response.json({ error: 'temporary' }, { status: 503 });
+      pending = false; settled = true;
+      return Response.json({ status: 'failed', refunded: true, balance: 6000 });
+    }
+    if (typeof url === 'string' && url.startsWith('/api/conversations/latest')) return Response.json(snapshot({ pending }));
+    return Response.json({ balance: 6000, status: 'active', messageCost: 1000 });
+  };
+  try {
+    const h = harness({ pollingMs: 5 }); await enter(h);
+    input(h).props.onChange({ target: { value: 'Explain the painting.' } });
+    h.nodes(h.render()).find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await tick();
+    const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
+    controller.enqueue(encode({ type: 'meta', conversationId: 'c1', conversationVersion: 2, messageId: 'a2', balance: 5000, messageCost: 1000 }));
+    controller.enqueue(encode({ type: 'delta', text: 'A partially delivered answer' }));
+    controller.close(); await tick(); await tick();
+    assert.ok(textContent(h.render()).includes('A partially delivered answer'), 'pending snapshot preserves partial text');
+    assert.ok(textContent(h.render()).includes('回复连接已中断'), 'reconciliation does not hide the interruption');
+    assert.equal(input(h).props.disabled, true);
+    stop = h.startRecovery();
+    for (let i = 0; i < 50 && !settled; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    await tick();
+    assert.equal(settled, true, 'actual recovery polling retries without manual refresh or a new send');
+    assert.equal(cancellations, 2); assert.equal(posts, 1);
+    assert.equal(input(h).props.disabled, false);
+    assert.equal(input(h).props.value, 'Explain the painting.');
+    assert.ok(textContent(h.render()).includes('额度已退回'));
+  } finally { stop?.(); globalThis.fetch = originalFetch; globalThis.window = originalWindow; }
+});
+
+test('lost done event recovers the saved answer instead of restoring a duplicate draft', async () => {
+  const originalFetch = globalThis.fetch, originalWindow = globalThis.window;
+  let controller, sent, complete = false, posts = 0;
+  globalThis.window = {};
+  globalThis.fetch = async (url, init) => {
+    if (url === '/api/chat') {
+      posts++; sent = JSON.parse(init.body);
+      return new Response(new ReadableStream({ start(c) { controller = c; } }));
+    }
+    if (url === '/api/chat/cancel') {
+      complete = true;
+      return Response.json({ status: 'complete', refunded: false, balance: 5000 });
+    }
+    if (typeof url === 'string' && url.startsWith('/api/conversations/latest')) return Response.json(snapshot(complete ? {
+      conversationVersion: 2, messages: [...snapshot().messages,
+        { id: sent.messageId, role: 'user', content: sent.content, createdAt: 2 },
+        { id: 'a2', role: 'assistant', content: 'A complete answer.', createdAt: 3 }],
+    } : {}));
+    return Response.json({ balance: 5000, status: 'active', messageCost: 1000 });
+  };
+  try {
+    const h = harness(); await enter(h);
+    input(h).props.onChange({ target: { value: 'Explain this map.' } });
+    h.nodes(h.render()).find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await tick();
+    controller.enqueue(new TextEncoder().encode('data: {"type":"meta","conversationId":"c1","conversationVersion":2,"messageId":"a2","balance":5000,"messageCost":1000}\n\ndata: {"type":"delta","text":"A complete answer."}\n\n'));
+    controller.close(); await tick(); await tick();
+    assert.equal(input(h).props.disabled, false); assert.equal(input(h).props.value, '');
+    assert.ok(textContent(h.render()).includes('回复已保存'));
+    assert.equal(h.nodes(h.render()).filter(n => n.props?.children === 'A complete answer.').length, 1);
+    assert.equal(posts, 1);
   } finally { globalThis.fetch = originalFetch; globalThis.window = originalWindow; }
 });

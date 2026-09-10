@@ -3,7 +3,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { loadTs, root } from './load-ts.mjs';
 import { createDatabase } from './sqlite-db.mjs';
-const { fetchChatResponse, fetchConversationJson, startConversationPolling } = loadTs(path.join(root, 'lib/conversation-recovery.ts'));
+const { fetchChatResponse, fetchConversationJson, readChatError, startConversationPolling } = loadTs(path.join(root, 'lib/conversation-recovery.ts'));
 const { readConversationStatus } = loadTs(path.join(root, 'lib/conversation-status.ts'));
 const credits = loadTs(path.join(root, 'lib/credits.ts'));
 const store = loadTs(path.join(root, 'lib/chat-store.ts'));
@@ -37,6 +37,15 @@ test('chat header timeout does not leave the send handler waiting forever', { ti
   globalThis.fetch = () => new Promise(() => {});
   try { await assert.rejects(fetchChatResponse('/fixture', {}, 10), /确认是否已提交/); }
   finally { globalThis.fetch = originalFetch; }
+});
+
+test('a hanging non-2xx error body is bounded and canceled without delaying reconciliation', { timeout: 1000 }, async () => {
+  let canceled = false;
+  const response = new Response(new ReadableStream({ cancel() { canceled = true; return new Promise(() => {}); } }), { status: 502 });
+  assert.equal(await readChatError(response, 10), null);
+  assert.equal(canceled, true);
+  assert.deepEqual(await readChatError(Response.json({ error: 'Not enough credits', balance: 0 }, { status: 402 })),
+    { error: 'Not enough credits', balance: 0 });
 });
 
 test('a completed reply winning against stale cleanup is not falsely reported as refunded', async () => {

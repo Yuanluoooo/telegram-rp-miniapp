@@ -51,7 +51,7 @@ import type { RecentConversation as ConversationPreview } from '@/lib/chat-store
 import { currentTheatreLabel, conversationTimeLabel } from '@/lib/conversation-display';
 import { readChatEvents } from '@/lib/chat-events';
 import { getTelegramHeaders, prepareTelegram } from '@/lib/telegram-client';
-import { fetchChatResponse, fetchConversationJson, startConversationPolling } from '@/lib/conversation-recovery';
+import { fetchChatResponse, fetchConversationJson, readChatError, settleChatInterruption, startConversationPolling } from '@/lib/conversation-recovery';
 
 type ChatMessage = {
   id: string;
@@ -189,6 +189,7 @@ export function RoleplayApp({
   const actionRef = useRef<{ kind: 'send' | 'reset'; characterId: string } | null>(null);
   const visibleCharacterRef = useRef(firstCharacter.id);
   const recoveryDraftRef = useRef<Record<string, { id: string; content: string }>>({});
+  const interruptedTurnsRef = useRef<Record<string, { userId: string; assistantId: string }>>({});
   const resetTargetRef = useRef<{ characterId: string; conversationId: string | null; conversationVersion: number } | null>(null);
   const hasPendingReply = pendingByCharacter[selected.id] ?? false;
   const readyToSend = conversationReady[selected.id] ?? false;
@@ -422,6 +423,14 @@ export function RoleplayApp({
     setIsLoadingConversation(true);
 
     try {
+      const interrupted = interruptedTurnsRef.current[character.id];
+      let settled: Awaited<ReturnType<typeof settleChatInterruption>> | undefined;
+      if (interrupted) {
+        setChatNotice('回复连接已中断，正在确认保存和退款状态，请勿重复发送。');
+        try { settled = await settleChatInterruption(character.id, interrupted.userId, getAccountHeaders()); }
+        catch { /* Status polling retries this exact turn; never resend the model request. */ }
+        if (requestSequence !== conversationRequestRef.current) return;
+      }
       const data = await fetchConversationJson<{
         conversationVersion: number;
         pending: boolean;
@@ -447,6 +456,12 @@ export function RoleplayApp({
       if (typeof data.balance === 'number') setCreditBalance(data.balance);
       if (data.recovered) setChatNotice('上次回复已超时，额度已退回，可以重新发送。');
       const recovery = recoveryDraftRef.current[character.id];
+      if (interrupted && !data.pending) {
+        const saved = data.messages?.some((message) => message.id === interrupted.assistantId);
+        setChatNotice(saved ? '连接曾中断，回复已保存，可以继续对话。'
+          : `本次回复未完成${settled?.refunded || data.recovered ? '，额度已退回' : ''}。${recovery ? '消息已放回输入框，可重新发送。' : '可以重新开始对话。'}`);
+        delete interruptedTurnsRef.current[character.id];
+      }
       if (recovery) {
         if (data.messages?.some((message) => message.id === recovery.id)) {
           delete recoveryDraftRef.current[character.id];
@@ -471,8 +486,8 @@ export function RoleplayApp({
       if (serverMessages) {
         setMessagesByCharacter((current) => ({
           ...current,
-          [character.id]: serverMessages.length
-            ? serverMessages.map((message) => ({
+          [character.id]: [
+            ...serverMessages.map((message) => ({
                 id: message.id,
                 role: message.role,
                 content: message.content,
@@ -481,8 +496,13 @@ export function RoleplayApp({
                   minute: '2-digit',
                   hour12: false,
                 }).format(new Date(message.createdAt * 1000)),
-              }))
-            : initialMessages(character),
+              })),
+            // A pending snapshot contains only committed history. Keep the
+            // interrupted turn visible, explicitly unconfirmed, until settled.
+            ...(data.pending && interrupted ? (current[character.id] ?? []).filter((message) =>
+              (message.id === interrupted.userId || message.id === interrupted.assistantId) &&
+              !serverMessages.some((stored) => stored.id === message.id)) : []),
+          ],
         }));
       }
     } catch (error) {
@@ -519,6 +539,10 @@ export function RoleplayApp({
     let stopped = false;
     const stop = startConversationPolling(async () => {
       if (actionRef.current || conversationFetchRef.current || visibleCharacterRef.current !== selected.id) return;
+      if (interruptedTurnsRef.current[selected.id]) {
+        await loadConversation(selected);
+        return;
+      }
       const sequence = conversationRequestRef.current;
       try {
         const state = await fetchConversationJson<{ pending: boolean; recovered: boolean; balance: number }>(
@@ -705,6 +729,8 @@ export function RoleplayApp({
 
     let assistantMessageId = crypto.randomUUID();
     let receivedText = false;
+    let accepted = false;
+    let confirmedDone = false;
     let shouldRemoveOptimisticMessage = false;
     try {
       const response = await fetchChatResponse('/api/chat', {
@@ -725,11 +751,7 @@ export function RoleplayApp({
         }),
       });
       if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as {
-          error?: string;
-          balance?: number;
-          messageCost?: number;
-        } | null;
+        const body = await readChatError(response);
         if (typeof body?.balance === 'number') {
           quotaRequestRef.current += 1;
           setCreditBalance(body.balance);
@@ -743,6 +765,7 @@ export function RoleplayApp({
 
       for await (const event of readChatEvents(response.body)) {
         if (event.type === 'meta') {
+          accepted = true;
           setConversationIds((current) => ({ ...current, [selected.id]: event.conversationId }));
           setConversationVersions((current) => ({ ...current, [selected.id]: event.conversationVersion }));
           assistantMessageId = event.messageId;
@@ -787,6 +810,7 @@ export function RoleplayApp({
           }
         }
         if (event.type === 'done') {
+          confirmedDone = true;
           setMessagesByCharacter((current) => ({
             ...current,
             [selected.id]: (current[selected.id] ?? []).map((message) =>
@@ -797,6 +821,14 @@ export function RoleplayApp({
       }
       if (!receivedText) throw new Error('角色没有返回有效内容');
     } catch (error) {
+      if (accepted && !confirmedDone && !shouldRemoveOptimisticMessage) {
+        interruptedTurnsRef.current[selected.id] = { userId: userMessage.id, assistantId: assistantMessageId };
+        setChatNotice('回复连接已中断，正在确认保存和退款状态，请勿重复发送。');
+      } else {
+        // Snapshot refresh may clear a transient read error, but must not hide
+        // the actual stream failure behind a generic processing message.
+        setChatNotice(error instanceof Error ? error.message : '本次回复未完成，请重试。');
+      }
       if (!isOpening) recoveryDraftRef.current[selected.id] = { id: userMessage.id, content };
       setChatError(
         error instanceof Error ? error.message : '发送失败，请稍后再试',

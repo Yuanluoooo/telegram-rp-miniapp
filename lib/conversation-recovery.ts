@@ -44,3 +44,42 @@ export async function fetchChatResponse(url: string, init: RequestInit, timeoutM
     ]);
   } finally { clearTimeout(timer!); }
 }
+
+export async function readChatError(response: Response, timeoutMs = 5_000) {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  let timer: ReturnType<typeof setTimeout>;
+  try {
+    return await Promise.race([
+      (async () => {
+        const decoder = new TextDecoder();
+        let text = '', size = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > 32_768) return null;
+          text += decoder.decode(value, { stream: true });
+        }
+        return JSON.parse(text + decoder.decode());
+      })().catch(() => null),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+    ]) as { error?: string; balance?: number; messageCost?: number } | null;
+  } finally {
+    clearTimeout(timer!);
+    // A stuck error body must not keep isReplying locked and polling disabled.
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+export async function settleChatInterruption(characterId: string, messageId: string, headers: HeadersInit) {
+  const state = await fetchConversationJson<{ status: 'complete' | 'failed'; balance: number; refunded: boolean }>(
+    '/api/chat/cancel', { method: 'POST', credentials: 'include',
+      headers: { ...Object.fromEntries(new Headers(headers)), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ characterId, messageId }) }, 10_000,
+  );
+  if (!['complete', 'failed'].includes(state.status) || typeof state.balance !== 'number' ||
+    (state.status === 'failed' && state.refunded !== true)) throw new Error('中断状态尚未确认，正在重试');
+  return state;
+}
