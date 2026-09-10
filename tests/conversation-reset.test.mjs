@@ -35,7 +35,7 @@ test('simultaneous openings debit once; pending snapshot is not mistaken for a f
     ]);
     assert.equal(results.filter(r => r.ok).length, 1);
     assert.equal(results.find(r => !r.ok).reason, 'processing');
-    assert.equal(balance(sqlite), 6000); assert.equal(version(sqlite), 1);
+    assert.equal(balance(sqlite), 3000); assert.equal(version(sqlite), 1);
     const snapshot = await store.readConversationSnapshot(db, viewer.id, character.id);
     assert.equal(snapshot.pending, true); assert.equal(snapshot.messages.length, 0);
     assert.equal(snapshot.conversationVersion, 1); assert.ok(snapshot.conversation.id);
@@ -51,7 +51,7 @@ test('normal turns reject both in-flight work and old versions without charging'
     assert.equal((await credits.chargeAndSaveUserMessage({ ...chat, messageId: 'm3', conversationVersion: 2 })).reason, 'processing');
     await finish(db, { userMessageId: 'm2', messageId: 'a2' });
     assert.equal((await credits.chargeAndSaveUserMessage({ ...chat, messageId: 'm4' })).reason, 'expired');
-    assert.equal(balance(sqlite), 5000); assert.equal(version(sqlite), 2);
+    assert.equal(balance(sqlite), 2000); assert.equal(version(sqlite), 2);
   } finally { sqlite.close(); }
 });
 
@@ -61,7 +61,7 @@ test('empty reset fences an uncharged start, and retries cannot delete a new con
     const reset = await store.resetCharacterConversations(db, viewer.id, character.id, 0, null);
     assert.equal(reset.expired, false); assert.equal(reset.conversationVersion, 1);
     assert.equal((await credits.chargeAndSaveUserMessage(opening(db))).reason, 'expired');
-    assert.equal(balance(sqlite), 7000);
+    assert.equal(balance(sqlite), 4000);
     await credits.chargeAndSaveUserMessage(opening(db, { conversationVersion: 1 })); await finish(db);
     const retry = await store.resetCharacterConversations(db, viewer.id, character.id, 0, null);
     assert.equal(retry.expired, true); assert.equal(retry.deletedMessages, 0);
@@ -81,16 +81,16 @@ test('reset refunds stale work once, but preserves live work and other users/rol
     await credits.chargeAndSaveUserMessage(opening(db));
     await credits.chargeAndSaveUserMessage(opening(db, { characterId: 'other', conversationId: 'other-c', messageId: 'other-m' }));
     const live = await store.resetCharacterConversations(db, viewer.id, character.id, 1, 'c1');
-    assert.equal(live.hasProcessing, true); assert.equal(version(sqlite), 1); assert.equal(balance(sqlite), 5000);
+    assert.equal(live.hasProcessing, true); assert.equal(version(sqlite), 1); assert.equal(balance(sqlite), 2000);
     sqlite.prepare('UPDATE messages SET created_at=?').run(Math.floor(Date.now()/1000)-300);
     await credits.touchProcessingMessage(db, viewer.id, 'm1');
     assert.equal((await store.resetCharacterConversations(db, viewer.id, character.id, 1, 'c1')).hasProcessing, true);
     sqlite.prepare('UPDATE messages SET processing_updated_at=NULL WHERE id=?').run('m1');
     const cleared = await store.resetCharacterConversations(db, viewer.id, character.id, 1, 'c1');
-    assert.equal(cleared.expired, false); assert.equal(balance(sqlite), 6000);
+    assert.equal(cleared.expired, false); assert.equal(balance(sqlite), 3000);
     assert.equal(sqlite.prepare('SELECT status FROM messages WHERE id=?').get('other-m').status, 'processing');
     await store.resetCharacterConversations(db, viewer.id, character.id, 1, 'c1');
-    assert.equal(balance(sqlite), 6000);
+    assert.equal(balance(sqlite), 3000);
     assert.equal(sqlite.prepare("SELECT count(*) AS n FROM usage_ledger WHERE type='message_refund'").get().n, 1);
     assert.equal((await store.resetCharacterConversations(db, 'another-user', 'other', 0, null)).expired, false);
     assert.ok(sqlite.prepare('SELECT id FROM conversations WHERE id=?').get('other-c'));
@@ -104,7 +104,7 @@ test('reset after history was read rejects the old charge, keeping the ledger un
     assert.equal((await store.listMessages(db, 'c1')).length, 2);
     await store.resetCharacterConversations(db, viewer.id, character.id, 1, 'c1');
     const rejected = await credits.chargeAndSaveUserMessage(opening(db, { conversationVersion: 1, isNewConversation: false, messageId: 'late', messageKind: 'chat' }));
-    assert.equal(rejected.reason, 'expired'); assert.equal(balance(sqlite), 6000); assert.equal(version(sqlite), 2);
+    assert.equal(rejected.reason, 'expired'); assert.equal(balance(sqlite), 3000); assert.equal(version(sqlite), 2);
   } finally { sqlite.close(); }
 });
 
@@ -140,7 +140,7 @@ test('HTTP rejects deleted IDs without rerouting and rejects clients missing a v
       }) }));
       assert.equal(response.status, 409); assert.equal((await response.json()).code, 'CONVERSATION_EXPIRED');
     }
-    assert.equal(modelCalls, 0); assert.equal(balance(sqlite), 5000); assert.equal(version(sqlite), 3);
+    assert.equal(modelCalls, 0); assert.equal(balance(sqlite), 2000); assert.equal(version(sqlite), 3);
     assert.equal((await store.listMessages(db, 'c2')).length, 2);
   } finally { sqlite.close(); }
 });
@@ -170,7 +170,7 @@ test('post-charge history failure is refunded, and history is read only after th
     await completed;
     assert.equal(events[0].conversationVersion, 1);
     assert.equal(events.at(-1).refunded, true); assert.equal(reads, 1); assert.equal(modelCalls, 0);
-    assert.equal(balance(sqlite), 7000); assert.equal(version(sqlite), 1);
+    assert.equal(balance(sqlite), 4000); assert.equal(version(sqlite), 1);
     assert.equal(sqlite.prepare('SELECT status FROM messages').get().status, 'failed');
   } finally { sqlite.close(); }
 });
@@ -188,7 +188,7 @@ test('DELETE route recovers a stale opening before resetting and preserves the n
       characterId: character.id, conversationId: 'c1', conversationVersion: 1,
     }) }));
     assert.equal(response.status, 200); assert.equal((await response.json()).conversationVersion, 2);
-    assert.equal(balance(sqlite), 7000); assert.equal(version(sqlite), 2);
+    assert.equal(balance(sqlite), 4000); assert.equal(version(sqlite), 2);
     assert.equal((await store.readConversationSnapshot(db, viewer.id, character.id)).conversation, null);
   } finally { sqlite.close(); }
 });

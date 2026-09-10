@@ -124,7 +124,7 @@ export function EmailLogin() {
             </div>}
           </form>
           <div className="mt-7 border-t border-white/10 pt-6 text-sm leading-6 text-white/55">
-            <p>新账号赠送 7,000 额度，每条消息消耗 1,000。</p>
+            <p>新账号赠送 4,000 额度，每条消息消耗 1,000。</p>
             <a href="https://t.me/ahappydog_bot?startapp" className="mt-4 inline-block text-[#ffbc9b]">已有 TG 账号？在 Telegram 中打开 →</a>
             <p className="mt-2">邮箱账号与未绑定的 TG 账号独立，不会自动合并余额或记录。</p>
           </div>

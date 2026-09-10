@@ -15,7 +15,7 @@ async function chargedFixture() {
     conversationId: 'conversation', characterId: 'museum', characterName: 'Guide',
     messageId: 'question', content: 'Explain the exhibit.', isNewConversation: true, conversationVersion: 0,
   });
-  assert.equal(charge.balance, 6000);
+  assert.equal(charge.balance, 3000);
   return { ...fixture, viewer };
 }
 
@@ -25,14 +25,14 @@ test('a live heartbeat prevents the stale refund, including a cleanup race', asy
     const now = Math.floor(Date.now() / 1000);
     sqlite.prepare('UPDATE messages SET created_at = ?').run(now - 300);
     await credits.touchProcessingMessage(db, viewer.id, 'question');
-    assert.equal((await credits.ensureUserAccount(db, viewer)).balance, 6000);
+    assert.equal((await credits.ensureUserAccount(db, viewer)).balance, 3000);
     // Simulate a cleanup that selected the row before the heartbeat arrived.
     await credits.refundMessageCharge(db, viewer.id, 'question', now - 120);
-    assert.equal(sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 6000);
+    assert.equal(sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 3000);
     assert.equal(sqlite.prepare('SELECT status FROM messages').get().status, 'processing');
     sqlite.prepare('UPDATE messages SET processing_updated_at = ?').run(now - 180);
-    assert.equal((await credits.ensureUserAccount(db, viewer)).balance, 7000);
-    assert.equal(await credits.refundMessageCharge(db, viewer.id, 'question'), 7000);
+    assert.equal((await credits.ensureUserAccount(db, viewer)).balance, 4000);
+    assert.equal(await credits.refundMessageCharge(db, viewer.id, 'question'), 4000);
     assert.equal(sqlite.prepare("SELECT count(*) AS count FROM usage_ledger WHERE type = 'message_refund'").get().count, 1);
   } finally { sqlite.close(); }
 });
@@ -43,7 +43,7 @@ test('a response committed before a disconnect cannot be refunded or marked fail
     await saveAssistantMessage({ db, userId: viewer.id, conversationId: 'conversation', userMessageId: 'question',
       messageId: 'answer', content: 'The exhibit is a map.', model: 'fixture' });
     await assert.rejects(credits.refundMessageCharge(db, viewer.id, 'question'), /Refund not confirmed/);
-    assert.equal(sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 6000);
+    assert.equal(sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 3000);
     assert.equal(sqlite.prepare("SELECT count(*) AS count FROM messages WHERE status = 'complete'").get().count, 2);
   } finally { sqlite.close(); }
 });
@@ -64,13 +64,13 @@ test('starting a character persists the exact card and rejects a competing openi
     const card = '  Name: Guide\r\nRole: Museum guide.\n';
     const request = { db, viewer, conversationId: 'new-conversation', characterId: 'museum', characterName: 'Guide',
       messageId: 'card-message', content: card, isNewConversation: true, messageKind: 'character_card', conversationVersion: 0 };
-    assert.equal((await credits.chargeAndSaveUserMessage(request)).balance, 6000);
+    assert.equal((await credits.chargeAndSaveUserMessage(request)).balance, 3000);
     const savedCard = sqlite.prepare('SELECT content, kind FROM messages').get();
     assert.equal(savedCard.content, card);
     assert.equal(savedCard.kind, 'character_card');
     const competing = await credits.chargeAndSaveUserMessage({ ...request, conversationId: 'another-conversation', messageId: 'another-card' });
     assert.equal(competing.ok, false);
-    assert.equal(competing.balance, 6000);
+    assert.equal(competing.balance, 3000);
     assert.equal(sqlite.prepare('SELECT count(*) AS count FROM messages').get().count, 1);
   } finally { sqlite.close(); }
 });

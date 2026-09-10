@@ -1202,7 +1202,7 @@ export function RoleplayApp({
             <p className="text-[12px] font-medium text-white/78">可用额度</p>
             <p className="text-[11px] text-white/45">
               {creditBalance === null
-                ? authState === 'guest' ? '登录领取 7,000 额度' : authError || quotaError || '读取中…'
+                ? authState === 'guest' ? '登录领取 4,000 额度' : authError || quotaError || '读取中…'
                 : `还可发送 ${Math.floor(creditBalance / messageCost)} 条`}
             </p>
           </div>
@@ -1210,7 +1210,7 @@ export function RoleplayApp({
             <div
               className="h-full rounded-full bg-gradient-to-r from-[#ff9d7a] to-[#ffd08a] transition-[width]"
               style={{
-                width: `${Math.min(100, Math.max(0, ((creditBalance ?? 0) / 7_000) * 100))}%`,
+                width: `${Math.min(100, Math.max(0, ((creditBalance ?? 0) / 4_000) * 100))}%`,
               }}
             />
           </div>

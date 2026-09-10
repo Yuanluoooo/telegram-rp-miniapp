@@ -23,7 +23,7 @@ test('a killed stream is settled by a separate request immediately, once, withou
   try {
     assert.equal(await credits.touchProcessingMessage(db, viewer.id, messageId), true);
     for (let i = 0; i < 2; i++) assert.deepEqual(await settleInterruptedMessage(db, viewer.id, 'guide', messageId),
-      { status: 'failed', refunded: true, balance: 7000 });
+      { status: 'failed', refunded: true, balance: 4000 });
     assert.equal((await store.readConversationSnapshot(db, viewer.id, 'guide')).pending, false);
     assert.equal(await credits.touchProcessingMessage(db, viewer.id, messageId), false);
     await assert.rejects(answer(db), /not finalized/);
@@ -36,7 +36,7 @@ test('an already committed reply wins: recovery neither refunds nor deletes it',
   const { db, sqlite } = await fixture();
   try {
     await answer(db);
-    assert.deepEqual(await settleInterruptedMessage(db, viewer.id, 'guide', messageId), { status: 'complete', refunded: false, balance: 6000 });
+    assert.deepEqual(await settleInterruptedMessage(db, viewer.id, 'guide', messageId), { status: 'complete', refunded: false, balance: 3000 });
     assert.equal((await store.listMessages(db, 'c1')).length, 2);
   } finally { sqlite.close(); }
 });
@@ -53,7 +53,7 @@ test('a reply completing after the recovery read still wins the atomic refund/sa
       }
       return statement;
     } };
-    assert.deepEqual(await settleInterruptedMessage(racing, viewer.id, 'guide', messageId), { status: 'complete', refunded: false, balance: 6000 });
+    assert.deepEqual(await settleInterruptedMessage(racing, viewer.id, 'guide', messageId), { status: 'complete', refunded: false, balance: 3000 });
   } finally { sqlite.close(); }
 });
 
@@ -68,7 +68,7 @@ test('foreign users, wrong characters and old retries cannot cancel a newer turn
       messageId: 'new-message', content: 'Explain the map.', isNewConversation: false, conversationVersion: 1 });
     await settleInterruptedMessage(db, viewer.id, 'guide', messageId);
     assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id='new-message'").get().status, 'processing');
-    assert.equal(sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 6000);
+    assert.equal(sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 3000);
   } finally { sqlite.close(); }
 });
 
@@ -78,7 +78,7 @@ test('a failed refund remains unconfirmed; no false success or lost charge', asy
     const broken = { ...db, batch: async () => { throw new Error('database unavailable'); } };
     await assert.rejects(settleInterruptedMessage(broken, viewer.id, 'guide', messageId), /unconfirmed/);
     assert.equal(sqlite.prepare('SELECT status FROM messages').get().status, 'processing');
-    assert.equal(sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 6000);
+    assert.equal(sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 3000);
   } finally { sqlite.close(); }
 });
 
@@ -99,6 +99,6 @@ test('recovery route requires authentication, same-origin JSON and an exact owne
     assert.equal((await POST(request({ characterId: 'guide', messageId: '00000000-0000-4000-8000-000000000002' }))).status, 404);
     const response = await POST(request());
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.deepEqual(await response.json(), { status: 'failed', refunded: true, balance: 7000 });
+    assert.deepEqual(await response.json(), { status: 'failed', refunded: true, balance: 4000 });
   } finally { sqlite.close(); }
 });

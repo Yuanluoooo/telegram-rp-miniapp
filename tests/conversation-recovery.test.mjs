@@ -71,7 +71,7 @@ test('a completed reply winning against stale cleanup is not falsely reported as
       return statement;
     } };
     const status = await readConversationStatus(racingDb, viewer, 'guide');
-    assert.equal(status.pending, false); assert.equal(status.recovered, false); assert.equal(status.balance, 6000);
+    assert.equal(status.pending, false); assert.equal(status.recovered, false); assert.equal(status.balance, 3000);
   } finally { sqlite.close(); }
 });
 
@@ -86,8 +86,8 @@ test('targeted status recovers stale charged work once, preserves a live other r
     }
     sqlite.prepare("UPDATE messages SET created_at=unixepoch()-300 WHERE id='m-guide'").run();
     const snapshot = await readConversationStatus(db, viewer, 'guide');
-    assert.equal(snapshot.pending, false); assert.equal(snapshot.recovered, true); assert.equal(snapshot.balance, 6000);
-    assert.equal((await readConversationStatus(db, viewer, 'guide')).balance, 6000);
+    assert.equal(snapshot.pending, false); assert.equal(snapshot.recovered, true); assert.equal(snapshot.balance, 3000);
+    assert.equal((await readConversationStatus(db, viewer, 'guide')).balance, 3000);
     assert.equal((await readConversationStatus(db, viewer, 'other')).pending, true);
     assert.equal(sqlite.prepare("SELECT count(*) AS n FROM usage_ledger WHERE type='message_refund'").get().n, 1);
     const before = sqlite.prepare('SELECT total_changes() AS n').get().n;

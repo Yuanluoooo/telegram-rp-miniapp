@@ -134,7 +134,7 @@ test('new email welcome credit is granted once across logins; TG balance and ema
   f.sqlite.prepare("INSERT INTO users (id,telegram_user_id,display_name,credit_balance,welcome_credit_granted_at) VALUES ('tg:123','123','Existing',4321,1)").run();
   const viewer = await auth.resolveEmailSession(f.db, request('/', { method: 'GET', token: first.token }));
   await Promise.all([credits.ensureUserAccount(f.db, viewer), credits.ensureUserAccount(f.db, viewer)]);
-  assert.equal(f.sqlite.prepare('SELECT credit_balance FROM users WHERE id=?').get(viewer.id).credit_balance, 7000);
+  assert.equal(f.sqlite.prepare('SELECT credit_balance FROM users WHERE id=?').get(viewer.id).credit_balance, 4000);
   f.sqlite.prepare("UPDATE users SET credit_balance=6000, display_name='Renamed' WHERE id=?").run(viewer.id);
   const second = await login(f, 'person@EXAMPLE.test', first.otp.now + 61);
   assert.equal(second.userId, first.userId);
@@ -195,7 +195,7 @@ test('auth routes enforce origin and JSON size; verification sets cookie and bon
   assert.equal(sessionBody.authenticated, true);
   assert.equal(sessionBody.viewer.id, verified.userId);
   assert.equal(sessionBody.viewer.authMethod, 'email');
-  assert.equal(f.sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 7000);
+  assert.equal(f.sqlite.prepare('SELECT credit_balance FROM users').get().credit_balance, 4000);
   const replay = await verify(request('/api/auth/email/verify', { body }));
   assert.equal(replay.status, 400); assert.equal(replay.headers.get('set-cookie'), null);
   const sendRoute = route(f, 'app/api/auth/email/request/route.ts').POST;
@@ -243,7 +243,7 @@ test('email-only production can stream, spend credits, list history and reset on
   assert.match(stream, /"type":"done"/);
   assert.match(stream, /"type":"delta","text":"Welcome\."/);
   const quota = route(f, 'app/api/quota/route.ts').GET;
-  assert.equal((await (await quota(request('/api/quota', { method: 'GET', token: signed.token }))).json()).balance, 6000);
+  assert.equal((await (await quota(request('/api/quota', { method: 'GET', token: signed.token }))).json()).balance, 3000);
   const conversations = route(f, 'app/api/conversations/route.ts');
   const listing = await (await conversations.GET(request('/api/conversations', { method: 'GET', token: signed.token }))).json();
   assert.equal(listing.conversations.length, 1);

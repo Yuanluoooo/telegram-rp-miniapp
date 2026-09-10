@@ -1,7 +1,7 @@
 import type { Viewer } from '@/lib/telegram-auth';
 import { ensureConversationState } from '@/lib/conversation-state';
 
-export const WELCOME_CREDIT = 7_000;
+export const WELCOME_CREDIT = 4_000;
 export const MESSAGE_CREDIT_COST = 1_000;
 export const STALE_PROCESSING_SECONDS = 120;
 export const MAX_PROCESSING_SECONDS = 22 * 60;
