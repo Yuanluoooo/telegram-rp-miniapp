@@ -1,12 +1,10 @@
-import { createDeepSeek } from '@ai-sdk/deepseek';
-import { streamText } from 'ai';
-
 import type { CharacterProfile } from '@/lib/characters';
 import type { StoredMessage } from '@/lib/chat-store';
 import { buildChatboxMessages } from '@/lib/chatbox-request';
 import { getRuntimeConfig } from '@/lib/database';
 import { GLOBAL_SYSTEM_PROMPT } from '@/lib/system-prompt';
 import type { ReplyEvent } from '@/lib/live-chat-stream';
+import { consumeDeepSeekStream, deepSeekHeaders, serializeDeepSeekMessages } from '@/lib/deepseek-stream';
 
 export async function generateCharacterReply(
   character: CharacterProfile,
@@ -18,59 +16,57 @@ export async function generateCharacterReply(
 
   if (!config.modelApiKey) throw new Error('Model API key is not configured');
 
-  const deepseek = createDeepSeek({
-    apiKey: config.modelApiKey,
-    baseURL: config.modelBaseUrl.replace(/\/$/, ''),
-  });
-
-  const result = streamText({
-    model: deepseek.chat(config.modelName),
-    messages: buildChatboxMessages({
-      systemPrompt: GLOBAL_SYSTEM_PROMPT,
-      characterCard: character.systemPrompt,
-      isOpening: options.isOpening,
-      greeting: character.greeting,
-      history,
-      userMessage,
+  options.signal?.throwIfAborted();
+  const response = await fetch(`${config.modelBaseUrl.replace(/\/$/, '').replace(/\/$/, '')}/chat/completions`, {
+    method: 'POST',
+    headers: deepSeekHeaders(config.modelApiKey),
+    signal: options.signal,
+    body: JSON.stringify({
       model: config.modelName,
-      utcOffsetMinutes: options.utcOffsetMinutes,
+      messages: serializeDeepSeekMessages(buildChatboxMessages({
+        systemPrompt: GLOBAL_SYSTEM_PROMPT,
+        characterCard: character.systemPrompt,
+        isOpening: options.isOpening,
+        greeting: character.greeting,
+        history,
+        userMessage,
+        model: config.modelName,
+        utcOffsetMinutes: options.utcOffsetMinutes,
+      }), config.modelName),
+      stream: true,
+      stream_options: { include_usage: true },
     }),
-    maxRetries: 0,
-    abortSignal: options.signal,
-    onError: () => undefined,
   });
+  if (!response.ok || !response.body) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new Error(`Model provider request failed (HTTP ${response.status})`);
+  }
 
   let content = '';
   let reasoning = '';
-  let finished = false;
   let phase: 'thinking' | 'writing' | undefined;
-  for await (const part of result.fullStream) {
+  await consumeDeepSeekStream(response.body, (delta) => {
     options.signal?.throwIfAborted();
-    if (part.type === 'error') throw new Error('Model stream failed', { cause: part.error });
-    if (part.type === 'abort') throw new Error('Model stream aborted');
-    if (part.type === 'reasoning-delta' && part.text) {
-      reasoning += part.text;
+    if (delta.reasoning_content) {
+      reasoning += delta.reasoning_content;
       options.onProgress?.();
+      if (phase !== 'thinking') {
+        phase = 'thinking';
+        options.onEvent?.({ type: 'status', phase });
+      }
     }
-    if ((part.type === 'reasoning-start' || part.type === 'reasoning-delta') && phase !== 'thinking') {
-      phase = 'thinking';
-      options.onEvent?.({ type: 'status', phase });
-    }
-    if (part.type === 'text-delta' && part.text) {
+    if (delta.content) {
       options.onProgress?.();
       if (phase !== 'writing') {
         phase = 'writing';
         options.onEvent?.({ type: 'status', phase });
       }
-      content += part.text;
-      options.onEvent?.({ type: 'delta', text: part.text });
+      content += delta.content;
+      options.onEvent?.({ type: 'delta', text: delta.content });
     }
-    if (part.type === 'finish') {
-      finished = part.finishReason === 'stop' || part.finishReason === 'length';
-    }
-  }
+  }, options.signal);
 
-  if (!finished || !content.trim()) {
+  if (!content.trim()) {
     throw new Error('Model provider returned an incomplete or empty response');
   }
 
