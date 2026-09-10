@@ -122,6 +122,103 @@ test('guest custom entry requests login without fetching or saving private cards
   assert.ok(!h.nodes(h.render()).some(n => n.type === 'CustomCharacterEditor'));
 });
 
+const branchHistory = () => snapshot({ conversation: { id: 'c1', activeBranchId: '' }, conversationVersion: 3,
+  branches: [{ id: '', action: 'original', createdAt: 0 }],
+  messages: [['a0','assistant','Opening'],['u1','user','Original question'],['a1','assistant','Original answer'],
+    ['u2','user','Later question'],['a2','assistant','Later answer']].map(([id,role,content])=>({id,role,content,createdAt:1})) });
+const streamReply = (request, text='Edited answer') => new Response(
+  'data: '+JSON.stringify({type:'meta',conversationId:'c1',conversationVersion:4,messageId:'new-answer',balance:3000,messageCost:1000})+'\n\n'+
+  'data: '+JSON.stringify({type:'delta',text})+'\n\n'+
+  'data: '+JSON.stringify({type:'done'})+'\n\n', {headers:{'Content-Type':'text/event-stream'}});
+
+test('edit confirmation sends one revision request, trims optimistic old continuation and allows free version switching', async t => {
+  const previousWindow=globalThis.window; globalThis.window={}; t.after(()=>{globalThis.window=previousWindow;});
+  let current=branchHistory(), finish; const posts=[],switches=[];
+  t.mock.method(globalThis,'fetch',async(url,init)=> {
+    if(url==='/api/chat') { posts.push(JSON.parse(init.body)); return new Promise(resolve=>{finish=resolve;}); }
+    if(url==='/api/conversations/branch') { switches.push(JSON.parse(init.body)); current={...branchHistory(),conversationVersion:5}; return Response.json({ok:true}); }
+    return Response.json(current);
+  });
+  const h=harness(); await enter(h);
+  input(h).props.onChange({target:{value:'Unsent normal draft'}});
+  h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑这条消息').props.onClick();
+  const field=h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑消息内容');
+  assert.equal(field.props.value,'Original question'); field.props.onChange({target:{value:'Edited question'}});
+  assert.ok(textContent(h.render()).includes('切换已有版本免费'));
+  const confirm=h.nodes(h.render()).find(n=>n.props?.children==='确认生成');
+  confirm.props.onClick(); confirm.props.onClick();
+  assert.equal(posts.length,1); assert.equal(posts[0].mode,'edit'); assert.equal(posts[0].targetMessageId,'u1');
+  assert.equal(posts[0].conversationVersion,3); assert.equal(posts[0].content,'Edited question');
+  assert.equal(textContent(h.render()).includes('Later answer'),false);
+  current={...branchHistory(),conversation:{id:'c1',activeBranchId:posts[0].messageId},conversationVersion:4,
+    branches:[...branchHistory().branches,{id:posts[0].messageId,action:'edit',createdAt:2}],
+    messages:[branchHistory().messages[0],{id:posts[0].messageId,role:'user',content:'Edited question',createdAt:2},
+      {id:'new-answer',role:'assistant',content:'Edited answer',createdAt:2}]};
+  finish(streamReply(posts[0])); await tick(); await tick();
+  assert.ok(textContent(h.render()).includes('Edited answer')); assert.equal(input(h).props.value,'Unsent normal draft');
+  const picker=h.nodes(h.render()).find(n=>n.type==='Select' && n.props?.onValueChange);
+  assert.equal(picker.props.value,posts[0].messageId); picker.props.onValueChange('original'); await tick(); await tick();
+  assert.equal(switches.length,1); assert.equal(switches[0].branchId,''); assert.equal(switches[0].conversationVersion,4);
+  assert.ok(textContent(h.render()).includes('Later answer')); assert.equal(posts.length,1);
+});
+
+test('opening regeneration sends a target without adding a fake user prompt, and pending replies disable revisions', async t => {
+  const previousWindow=globalThis.window; globalThis.window={}; t.after(()=>{globalThis.window=previousWindow;});
+  let current=branchHistory(); const posts=[];
+  t.mock.method(globalThis,'fetch',async(url,init)=> {
+    if(url==='/api/chat') { const body=JSON.parse(init.body); posts.push(body); current={...branchHistory(),conversationVersion:4,messages:[{id:'new-answer',role:'assistant',content:'New opening',createdAt:2}]}; return streamReply(body,'New opening'); }
+    return Response.json(current);
+  });
+  const h=harness(); await enter(h);
+  h.nodes(h.render()).find(n=>n.props?.['aria-label']==='重新生成这条回复').props.onClick();
+  assert.equal(h.nodes(h.render()).some(n=>n.props?.['aria-label']==='编辑消息内容'),false);
+  h.nodes(h.render()).find(n=>n.props?.children==='确认生成').props.onClick(); await tick(); await tick();
+  assert.equal(posts.length,1); assert.equal(posts[0].mode,'regenerate'); assert.equal(posts[0].targetMessageId,'a0'); assert.equal(posts[0].content,'');
+  assert.ok(textContent(h.render()).includes('New opening')); assert.equal(textContent(h.render()).includes('Later answer'),false);
+  current={...branchHistory(),pending:true}; const pending=harness(); await enter(pending);
+  for (const action of pending.nodes(pending.render()).filter(n=>['编辑这条消息','重新生成这条回复'].includes(n.props?.['aria-label']))) assert.equal(action.props.disabled,true);
+});
+
+test('failed edit restores the original conversation and keeps the edited draft for a deliberate retry', async t => {
+  const previousWindow=globalThis.window; globalThis.window={}; t.after(()=>{globalThis.window=previousWindow;});
+  let current=branchHistory(),posts=0;
+  t.mock.method(globalThis,'fetch',async(url)=> {
+    if(url==='/api/quota') return Response.json({balance:4000,messageCost:1000,status:'active'});
+    if(url==='/api/chat') { posts++; current={...current,conversationVersion:4}; return Response.json({error:'Synthetic failure; credits returned',balance:4000},{status:503}); }
+    return Response.json(current);
+  });
+  const h=harness(); await enter(h);
+  h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑这条消息').props.onClick();
+  h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑消息内容').props.onChange({target:{value:'Keep my edited draft'}});
+  h.nodes(h.render()).find(n=>n.props?.children==='确认生成').props.onClick(); await tick(); await tick();
+  assert.ok(textContent(h.render()).includes('Later answer')); assert.equal(input(h).props.value,''); assert.equal(posts,1);
+  h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑这条消息').props.onClick();
+  assert.equal(h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑消息内容').props.value,'Keep my edited draft');
+});
+
+test('interrupted revisions never append uncommitted partial text to the original branch', async t => {
+  const previousWindow=globalThis.window; globalThis.window={}; t.after(()=>{globalThis.window=previousWindow;});
+  let current=branchHistory();
+  t.mock.method(globalThis,'fetch',async(url)=> {
+    if(url==='/api/quota') return Response.json({balance:3000,messageCost:1000,status:'active'});
+    if(url==='/api/chat/cancel') return Response.json({error:'Temporary recovery failure'},{status:503});
+    if(url==='/api/chat') {
+      current={...current,pending:true,conversationVersion:4};
+      return new Response('data: {"type":"meta","conversationId":"c1","conversationVersion":4,"messageId":"new-answer","balance":3000,"messageCost":1000}\n\ndata: {"type":"delta","text":"Uncommitted revision fragment"}\n\n');
+    }
+    return Response.json(current);
+  });
+  const h=harness(); await enter(h);
+  h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑这条消息').props.onClick();
+  h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑消息内容').props.onChange({target:{value:'Changed question'}});
+  h.nodes(h.render()).find(n=>n.props?.children==='确认生成').props.onClick(); await tick(); await tick();
+  assert.ok(textContent(h.render()).includes('Later answer'));
+  assert.equal(textContent(h.render()).includes('Uncommitted revision fragment'),false);
+  assert.equal(textContent(h.render()).includes('Changed question'),false);
+  assert.equal(input(h).props.disabled,true);
+  assert.ok(textContent(h.render()).includes('回复连接已中断'));
+});
+
 test('messages tab loads real roles, searches previews, opens the selected role and returns to the inbox', async () => {
   const previousFetch = globalThis.fetch, previousWindow = globalThis.window;
   const base = harness().character;

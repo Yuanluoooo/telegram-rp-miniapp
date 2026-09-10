@@ -105,6 +105,25 @@ test('admin email is not editable and raw identity/session/challenge tables rema
   }
 });
 
+test('admin message edits invalidate conversation versions and cannot alter a role during generation', async t => {
+  const f=fixture(t);
+  f.sqlite.exec(`INSERT INTO conversations(id,user_id,character_id,title) VALUES ('c','email:verified','guide','Museum');
+    INSERT INTO conversation_states VALUES ('email:verified','guide',5,NULL);
+    INSERT INTO messages(id,conversation_id,role,content) VALUES ('m','c','user','Original');`);
+  const update=()=>f.route.PATCH(request({table:'messages',body:{table:'messages',id:'m',version:0,requestId:crypto.randomUUID(),changes:{content:'Admin correction'}}}));
+  const prepared=f.sqlite.prepare("SELECT revision FROM conversation_states WHERE user_id='email:verified'");
+  f.sqlite.exec("INSERT INTO messages(id,conversation_id,role,content,status) VALUES ('pending','c','user','Synthetic','processing')");
+  assert.equal((await update()).status,409);
+  assert.equal(f.sqlite.prepare("SELECT content FROM messages WHERE id='m'").get().content,'Original'); assert.equal(prepared.get().revision,5);
+  f.sqlite.exec("UPDATE messages SET status='failed' WHERE id='pending'");
+  assert.equal((await update()).status,200);
+  assert.equal(f.sqlite.prepare("SELECT content FROM messages WHERE id='m'").get().content,'Admin correction'); assert.equal(prepared.get().revision,6);
+  const invalid = await f.route.PATCH(request({table:'messages',body:{table:'messages',id:'m',version:1,requestId:crypto.randomUUID(),changes:{status:'processing'}}}));
+  assert.equal(invalid.status,400, 'only the charged request pipeline may create a processing message');
+  assert.equal(f.sqlite.prepare("SELECT status FROM messages WHERE id='m'").get().status,'complete');
+  assert.equal(prepared.get().revision,6);
+});
+
 test('admin email cells render the whole address without ellipsis and handle Telegram blanks', () => {
   const source = readFileSync(path.join(root, 'app/admin/admin-dashboard.tsx'), 'utf8');
   // Evaluate the actual rendering functions without a browser or an admin session.

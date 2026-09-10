@@ -1,5 +1,6 @@
 import { ensureConversationState } from '@/lib/conversation-state';
 import { cleanupStaleMessages } from '@/lib/credits';
+import { visibleMessageSql, type ConversationBranch } from './message-branches';
 
 export type StoredMessage = {
   id: string;
@@ -55,6 +56,7 @@ export async function listRecentConversations(
            conversation.character_id,
            conversation.last_message_at,
            conversation.created_at,
+           conversation.active_branch_id,
            ROW_NUMBER() OVER (
              PARTITION BY conversation.character_id
              ORDER BY
@@ -97,6 +99,7 @@ export async function listRecentConversations(
            WHERE candidate_message.conversation_id = recent_conversation.id
              AND candidate_message.status = 'complete'
              AND candidate_message.kind = 'chat'
+             AND ${visibleMessageSql('candidate_message', 'recent_conversation.active_branch_id')}
            ORDER BY candidate_message.created_at DESC, candidate_message.rowid DESC
            LIMIT 1
          )
@@ -121,15 +124,16 @@ export async function listRecentConversations(
   return result.results.map((row) => ({ ...row, available: Boolean(row.available), pending: Boolean(row.pending) }));
 }
 
-export async function listMessages(db: D1Database, conversationId: string) {
+export async function listMessages(db: D1Database, conversationId: string, branchId?: string) {
   const result = await db
     .prepare(
-      `SELECT id, role, content, reasoning, kind, created_at AS createdAt
-       FROM messages
-       WHERE conversation_id = ?1 AND status = 'complete'
-       ORDER BY created_at ASC, rowid ASC`,
+      `SELECT m.id, m.role, m.content, m.reasoning, m.kind, m.created_at AS createdAt
+       FROM messages m JOIN conversations c ON c.id = m.conversation_id
+       WHERE m.conversation_id = ?1 AND m.status = 'complete'
+         AND ${visibleMessageSql('m', 'COALESCE(?2, c.active_branch_id)')}
+       ORDER BY m.created_at ASC, m.rowid ASC`,
     )
-    .bind(conversationId)
+    .bind(conversationId, branchId ?? null)
     .all<StoredMessage>();
   return result.results;
 }
@@ -216,18 +220,26 @@ export async function readConversationSnapshot(db: D1Database, userId: string, c
   const latest = `SELECT id FROM conversations WHERE user_id = ?1 AND character_id = ?2
     ORDER BY last_message_at DESC, created_at DESC, id DESC LIMIT 1`;
   // These reads share a D1 transaction: no mixing pre-reset messages with a post-reset version.
-  const [state, conversations, messages, pending] = await db.batch([
+  const [state, conversations, messages, pending, branches] = await db.batch([
     db.prepare('SELECT revision FROM conversation_states WHERE user_id = ?1 AND character_id = ?2').bind(userId, characterId),
-    db.prepare(latest).bind(userId, characterId),
-    db.prepare(`SELECT id, role, content, kind, created_at AS createdAt FROM messages
-      WHERE conversation_id = (${latest}) AND status = 'complete'
-      ORDER BY created_at ASC, rowid ASC`).bind(userId, characterId),
+    db.prepare(`SELECT id, active_branch_id AS activeBranchId FROM conversations WHERE id = (${latest})`).bind(userId, characterId),
+    db.prepare(`SELECT m.id, m.role, m.content, m.kind, m.created_at AS createdAt FROM messages m
+      JOIN conversations c ON c.id = m.conversation_id
+      WHERE m.conversation_id = (${latest}) AND m.status = 'complete'
+        AND ${visibleMessageSql('m', 'c.active_branch_id')}
+      ORDER BY m.created_at ASC, m.rowid ASC`).bind(userId, characterId),
     db.prepare(`SELECT EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
       WHERE c.user_id = ?1 AND c.character_id = ?2 AND m.role = 'user' AND m.status = 'processing') AS pending`).bind(userId, characterId),
+    db.prepare(`SELECT b.id, b.action, b.created_at AS createdAt FROM chat_branches b JOIN messages u ON u.id = b.id
+      WHERE b.conversation_id = (${latest}) AND u.status = 'complete'
+        AND EXISTS (SELECT 1 FROM messages a WHERE a.conversation_id = b.conversation_id AND a.branch_id = b.id AND a.role = 'assistant' AND a.status = 'complete')
+        AND NOT EXISTS (SELECT 1 FROM usage_ledger WHERE reference_id = 'message_refund:' || ?1 || ':' || b.id)
+      ORDER BY b.created_at, b.rowid`).bind(userId, characterId),
   ]);
   return {
     conversationVersion: Number((state.results[0] as { revision: number }).revision),
-    conversation: (conversations.results[0] as { id: string } | undefined) ?? null,
+    conversation: (conversations.results[0] as { id: string; activeBranchId: string } | undefined) ?? null,
+    branches: [{ id: '', action: 'original', createdAt: 0 }, ...branches.results] as ConversationBranch[],
     messages: (messages.results as StoredMessage[]).filter((message) => message.kind !== 'character_card'),
     pending: Boolean((pending.results[0] as { pending: number }).pending),
   };
@@ -263,16 +275,22 @@ export async function saveAssistantMessage({
              last_admin_request_id = NULL
          WHERE id = ?1 AND conversation_id = ?2
            AND role = 'user' AND status = 'processing'
+           AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = ?2 AND c.user_id = ?4)
+           AND (NOT EXISTS (SELECT 1 FROM chat_branches WHERE id = ?1) OR EXISTS (
+             SELECT 1 FROM chat_branches b JOIN conversations c ON c.id = b.conversation_id
+             JOIN conversation_states s ON s.user_id = c.user_id AND s.character_id = c.character_id
+             WHERE b.id = ?1 AND b.conversation_id = ?2 AND b.parent_branch_id = c.active_branch_id AND s.last_mutation_id = ?1
+           ))
            AND NOT EXISTS (
              SELECT 1 FROM usage_ledger WHERE reference_id = ?3
            )`,
       )
-      .bind(userMessageId, conversationId, refundReference),
+      .bind(userMessageId, conversationId, refundReference, userId),
     db
       .prepare(
         `INSERT INTO messages
-           (id, conversation_id, role, content, model, status, created_at, reasoning)
-         SELECT ?1, ?2, 'assistant', ?3, ?4, 'complete', ?5, ?8
+           (id, conversation_id, role, content, model, status, created_at, reasoning, branch_id)
+         SELECT ?1, ?2, 'assistant', ?3, ?4, 'complete', ?5, ?8, (SELECT branch_id FROM messages WHERE id = ?6)
          WHERE EXISTS (
            SELECT 1 FROM messages
            WHERE id = ?6 AND conversation_id = ?2
@@ -292,6 +310,11 @@ export async function saveAssistantMessage({
         refundReference,
         reasoning ?? null,
       ),
+    db.prepare(`UPDATE conversations SET active_branch_id = ?1, admin_version = admin_version + 1, last_admin_request_id = NULL
+      WHERE id = ?2 AND user_id = ?3
+        AND EXISTS (SELECT 1 FROM chat_branches WHERE id = ?1 AND conversation_id = ?2 AND parent_branch_id = conversations.active_branch_id)
+        AND EXISTS (SELECT 1 FROM messages WHERE id = ?4 AND conversation_id = ?2 AND branch_id = ?1 AND status = 'complete')`)
+      .bind(userMessageId, conversationId, userId, messageId),
     db
       .prepare(
         `UPDATE conversations

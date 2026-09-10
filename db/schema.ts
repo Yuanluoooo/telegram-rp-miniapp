@@ -114,6 +114,7 @@ export const conversations = sqliteTable(
     characterId: text('character_id').notNull(),
     title: text('title').notNull(),
     summary: text('summary').notNull().default(''),
+    activeBranchId: text('active_branch_id').notNull().default(''),
     lastMessageAt: integer('last_message_at')
       .notNull()
       .default(sql`(unixepoch())`),
@@ -161,6 +162,7 @@ export const messages = sqliteTable(
     status: text('status').notNull().default('complete'),
     processingUpdatedAt: integer('processing_updated_at'),
     kind: text('kind').notNull().default('chat'),
+    branchId: text('branch_id').notNull().default(''),
     createdAt: integer('created_at')
       .notNull()
       .default(sql`(unixepoch())`),
@@ -174,6 +176,21 @@ export const messages = sqliteTable(
     ),
   ],
 );
+
+// Root messages use ''. Forks reference immutable prefix rows without copying text.
+export const chatBranches = sqliteTable('chat_branches', {
+  id: text('id').primaryKey(),
+  conversationId: text('conversation_id').notNull().references(() => conversations.id, { onDelete: 'cascade' }),
+  parentBranchId: text('parent_branch_id').notNull(),
+  targetMessageId: text('target_message_id').notNull(),
+  action: text('action').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, table => [index('chat_branches_conversation_idx').on(table.conversationId, table.createdAt)]);
+
+export const branchMessages = sqliteTable('branch_messages', {
+  branchId: text('branch_id').notNull().references(() => chatBranches.id, { onDelete: 'cascade' }),
+  messageId: text('message_id').notNull().references(() => messages.id, { onDelete: 'cascade' }),
+}, table => [primaryKey({ columns: [table.branchId, table.messageId] }), index('branch_messages_message_idx').on(table.messageId)]);
 
 export const usageLedger = sqliteTable(
   'usage_ledger',

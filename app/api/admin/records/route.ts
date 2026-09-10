@@ -210,7 +210,7 @@ const EDIT_RULES: Partial<Record<TableKey, Record<string, FieldRule>>> = {
     status: {
       min: 1,
       max: 20,
-      options: ['processing', 'complete', 'failed', 'flagged', 'hidden'],
+      options: ['complete', 'failed', 'flagged', 'hidden'],
     },
   },
   reports: {
@@ -549,6 +549,13 @@ export async function PATCH(request: Request) {
         { status: 409 },
       );
     }
+    if (table === 'messages' && await db.prepare(`SELECT 1 FROM messages target
+      JOIN conversations owner ON owner.id = target.conversation_id
+      JOIN conversations other ON other.user_id = owner.user_id AND other.character_id = owner.character_id
+      JOIN messages pending ON pending.conversation_id = other.id
+      WHERE target.id = ?1 AND pending.role = 'user' AND pending.status = 'processing' LIMIT 1`).bind(recordId).first()) {
+      return adminJson({ error: '该角色正在生成回复，请完成后再修改消息' }, { status: 409 });
+    }
 
     const beforeValues = Object.fromEntries(
       editableColumns.map((field) => [field, String(before[field] ?? '')]),
@@ -614,7 +621,13 @@ export async function PATCH(request: Request) {
       .prepare(
         `UPDATE ${table}
          SET ${assignments.join(', ')}
-         WHERE id = ?${recordIdIndex} AND admin_version = ?${versionIndex}`,
+         WHERE id = ?${recordIdIndex} AND admin_version = ?${versionIndex}
+         ${table === 'messages' ? `AND NOT EXISTS (
+           SELECT 1 FROM conversations owner JOIN conversations other
+             ON other.user_id = owner.user_id AND other.character_id = owner.character_id
+           JOIN messages pending ON pending.conversation_id = other.id
+           WHERE owner.id = messages.conversation_id AND pending.role = 'user' AND pending.status = 'processing'
+         )` : ''}`,
       )
       .bind(
         ...entries.map(([field, value]) =>
@@ -695,6 +708,15 @@ export async function PATCH(request: Request) {
     const statements = ledgerStatement
       ? [updateStatement, ledgerStatement, auditStatement]
       : [updateStatement, auditStatement];
+    if (table === 'messages') {
+      // Admin edits invalidate user-side branch targets too. The mutation above
+      // blocks while generation is running, so saved prefixes cannot change mid-turn.
+      statements.splice(1, 0, db.prepare(`INSERT INTO conversation_states (user_id, character_id, revision, last_mutation_id)
+        SELECT c.user_id, c.character_id, 1, ?2 FROM conversations c JOIN messages m ON m.conversation_id = c.id
+        WHERE m.id = ?1 AND m.last_admin_request_id = ?2
+        ON CONFLICT(user_id, character_id) DO UPDATE SET revision = revision + 1, last_mutation_id = excluded.last_mutation_id`)
+        .bind(recordId, requestId));
+    }
     const results = await db.batch(statements);
     const updateResult = results[0]!;
     const ledgerResult = ledgerStatement ? results[1] : null;

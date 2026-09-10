@@ -46,6 +46,9 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import type { ConversationBranch } from '@/lib/message-branches';
 import { CustomCharacterEditor } from './custom-character-editor';
 import { publicCustomCharacter, type CustomCharacterData } from '@/lib/custom-character-profile';
 import { fetchCustomCharacter } from '@/lib/custom-character-client';
@@ -65,6 +68,8 @@ type ChatMessage = {
 };
 
 type AppView = 'discover' | 'messages' | 'profile' | 'chat';
+type MessageRevision = { mode: 'edit' | 'regenerate'; targetMessageId: string; content: string;
+  characterId: string; conversationId: string; conversationVersion: number };
 
 type QuotaResponse = {
   userId: string;
@@ -189,10 +194,10 @@ export function RoleplayApp({
   const conversationListRequestRef = useRef(0);
   const conversationListInFlightRef = useRef<number | null>(null);
   const [chatReturnView, setChatReturnView] = useState<'discover' | 'messages'>('discover');
-  const actionRef = useRef<{ kind: 'send' | 'reset'; characterId: string } | null>(null);
+  const actionRef = useRef<{ kind: 'send' | 'reset' | 'branch'; characterId: string } | null>(null);
   const visibleCharacterRef = useRef(firstCharacter.id);
   const recoveryDraftRef = useRef<Record<string, { id: string; content: string }>>({});
-  const interruptedTurnsRef = useRef<Record<string, { userId: string; assistantId: string }>>({});
+  const interruptedTurnsRef = useRef<Record<string, { userId: string; assistantId: string; revision: boolean }>>({});
   const resetTargetRef = useRef<{ characterId: string; conversationId: string | null; conversationVersion: number } | null>(null);
   const hasPendingReply = pendingByCharacter[selected.id] ?? false;
   const readyToSend = conversationReady[selected.id] ?? false;
@@ -202,6 +207,10 @@ export function RoleplayApp({
   const [customError, setCustomError] = useState('');
   const [customOpen, setCustomOpen] = useState(false);
   const customRequestRef = useRef(0);
+  const messageEditDrafts = useRef<Record<string, string>>({});
+  const [messageRevision, setMessageRevision] = useState<MessageRevision | null>(null);
+  const [branchesByCharacter, setBranchesByCharacter] = useState<Record<string, ConversationBranch[]>>({});
+  const [activeBranches, setActiveBranches] = useState<Record<string, string>>({});
   const allCharacters = useMemo(() => customCharacter ? [...characters, publicCustomCharacter(customCharacter)] : characters,
     [characters, customCharacter]);
   const searchTerm = conversationSearch.trim().toLocaleLowerCase();
@@ -437,6 +446,7 @@ export function RoleplayApp({
     };
     const backButton = telegramWindow.Telegram?.WebApp?.BackButton;
     const handleBack = () => {
+      if (messageRevision) { setMessageRevision(null); return; }
       if (customOpen) { setCustomOpen(false); return; }
       if (resetOpen) {
         setResetOpen(false);
@@ -455,7 +465,7 @@ export function RoleplayApp({
       backButton?.hide();
     }
     return () => backButton?.offClick(handleBack);
-  }, [rechargeOpen, resetOpen, customOpen, view, chatReturnView]);
+  }, [rechargeOpen, resetOpen, customOpen, messageRevision, view, chatReturnView]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -481,7 +491,8 @@ export function RoleplayApp({
         pending: boolean;
         balance?: number;
         recovered?: boolean;
-        conversation?: { id: string } | null;
+        conversation?: { id: string; activeBranchId?: string } | null;
+        branches?: ConversationBranch[];
         messages?: Array<{
           id: string;
           role: 'assistant' | 'user';
@@ -495,6 +506,8 @@ export function RoleplayApp({
         throw new Error('会话版本不匹配，请重新打开小程序');
       }
       setConversationVersions((current) => ({ ...current, [character.id]: data.conversationVersion }));
+      setBranchesByCharacter((current) => ({ ...current, [character.id]: data.branches ?? [] }));
+      setActiveBranches((current) => ({ ...current, [character.id]: data.conversation?.activeBranchId ?? '' }));
       setPendingByCharacter((current) => ({ ...current, [character.id]: data.pending }));
       setConversationReady((current) => ({ ...current, [character.id]: true }));
       setChatError('');
@@ -544,7 +557,8 @@ export function RoleplayApp({
               })),
             // A pending snapshot contains only committed history. Keep the
             // interrupted turn visible, explicitly unconfirmed, until settled.
-            ...(data.pending && interrupted ? (current[character.id] ?? []).filter((message) =>
+            // A revision belongs to an uncommitted branch, not this active history.
+            ...(data.pending && interrupted && !interrupted.revision ? (current[character.id] ?? []).filter((message) =>
               (message.id === interrupted.userId || message.id === interrupted.assistantId) &&
               !serverMessages.some((stored) => stored.id === message.id)) : []),
           ],
@@ -566,7 +580,8 @@ export function RoleplayApp({
       else setView('profile');
       return;
     }
-    if (actionRef.current?.kind === 'reset') return;
+    if (actionRef.current?.kind === 'reset' || actionRef.current?.kind === 'branch') return;
+    setMessageRevision(null);
     visibleCharacterRef.current = character.id;
     conversationRequestRef.current += 1;
     setIsLoadingConversation(false);
@@ -735,9 +750,31 @@ export function RoleplayApp({
     return () => lifecycle.abort();
   }, [allCharacters, openChat]);
 
-  async function submitMessage(event?: SyntheticEvent<HTMLFormElement>, isOpening = false) {
+  async function changeBranch(branchId: string) {
+    if (actionRef.current || isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply) return;
+    actionRef.current = { kind: 'branch', characterId: selected.id };
+    conversationRequestRef.current++;
+    setIsLoadingConversation(true); setChatError(''); setChatNotice('');
+    try {
+      await fetchConversationJson('/api/conversations/branch', { method: 'POST', credentials: 'include',
+        headers: { ...getAccountHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ characterId: selected.id, conversationId: conversationIds[selected.id],
+          conversationVersion: conversationVersions[selected.id], branchId }),
+      }, 20_000, { fallback: '切换失败，请刷新后重试', timeout: '切换超时，请刷新确认当前版本', readServerError: true });
+    } catch (error) { setChatNotice(error instanceof Error ? error.message : '版本切换失败'); }
+    finally { actionRef.current = null; await loadConversation(selected); }
+  }
+
+  async function submitMessage(event?: SyntheticEvent<HTMLFormElement>, isOpening = false, revision?: MessageRevision) {
     event?.preventDefault();
-    const content = isOpening ? '' : draft;
+    const targetIndex = revision ? messages.findIndex(message => message.id === revision.targetMessageId) : -1;
+    const sourceIndex = revision?.mode === 'regenerate' ? targetIndex - 1 : targetIndex;
+    if (revision && (targetIndex < 0 || revision.characterId !== selected.id || revision.conversationId !== conversationIds[selected.id] ||
+      revision.conversationVersion !== conversationVersions[selected.id])) {
+      setMessageRevision(null); setChatNotice('会话已变化，请刷新后重新选择消息'); return;
+    }
+    if (revision) isOpening = revision.mode === 'regenerate' && sourceIndex < 0;
+    const content = isOpening ? '' : revision ? revision.mode === 'edit' ? revision.content : messages[sourceIndex]?.content ?? '' : draft;
     if ((!isOpening && !content.trim()) || actionRef.current || isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply) return;
     if (accountStatus && accountStatus !== 'active') {
       setChatError('当前账号已暂停使用');
@@ -751,6 +788,8 @@ export function RoleplayApp({
     }
 
     actionRef.current = { kind: 'send', characterId: selected.id };
+    if (revision?.mode === 'edit') messageEditDrafts.current[revision.targetMessageId] = content;
+    setMessageRevision(null);
     conversationRequestRef.current += 1;
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
@@ -758,7 +797,7 @@ export function RoleplayApp({
       content,
       time: nowLabel(),
     };
-    if (!isOpening) setDraft('');
+    if (!isOpening && !revision) setDraft('');
     setChatNotice('');
     setIsReplying(true);
     setReplyPhase('connecting');
@@ -767,7 +806,7 @@ export function RoleplayApp({
     setMessagesByCharacter((current) => ({
       ...current,
       [selected.id]: [
-        ...(current[selected.id] ?? initialMessages(selected)),
+        ...(revision ? messages.slice(0, Math.max(0, sourceIndex)) : current[selected.id] ?? initialMessages(selected)),
         ...(isOpening ? [] : [userMessage]),
       ],
     }));
@@ -791,7 +830,8 @@ export function RoleplayApp({
           conversationVersion: conversationVersions[selected.id],
           utcOffsetMinutes: -new Date().getTimezoneOffset(),
           content,
-          mode: isOpening ? 'start' : 'chat',
+          mode: revision?.mode ?? (isOpening ? 'start' : 'chat'),
+          ...(revision ? { targetMessageId: revision.targetMessageId } : {}),
           messageId: userMessage.id,
         }),
       });
@@ -856,6 +896,7 @@ export function RoleplayApp({
         }
         if (event.type === 'done') {
           confirmedDone = true;
+          if (revision?.mode === 'edit') delete messageEditDrafts.current[revision.targetMessageId];
           setMessagesByCharacter((current) => ({
             ...current,
             [selected.id]: (current[selected.id] ?? []).map((message) =>
@@ -867,14 +908,14 @@ export function RoleplayApp({
       if (!receivedText) throw new Error('角色没有返回有效内容');
     } catch (error) {
       if (accepted && !confirmedDone && !shouldRemoveOptimisticMessage) {
-        interruptedTurnsRef.current[selected.id] = { userId: userMessage.id, assistantId: assistantMessageId };
+        interruptedTurnsRef.current[selected.id] = { userId: userMessage.id, assistantId: assistantMessageId, revision: Boolean(revision) };
         setChatNotice('回复连接已中断，正在确认保存和退款状态，请勿重复发送。');
       } else {
         // Snapshot refresh may clear a transient read error, but must not hide
         // the actual stream failure behind a generic processing message.
         setChatNotice(error instanceof Error ? error.message : '本次回复未完成，请重试。');
       }
-      if (!isOpening) recoveryDraftRef.current[selected.id] = { id: userMessage.id, content };
+      if (!isOpening && !revision) recoveryDraftRef.current[selected.id] = { id: userMessage.id, content };
       setChatError(
         error instanceof Error ? error.message : '发送失败，请稍后再试',
       );
@@ -887,7 +928,7 @@ export function RoleplayApp({
         }));
       }
       if (shouldRemoveOptimisticMessage) {
-        if (!isOpening && visibleCharacterRef.current === selected.id) setDraft((current) => current || content);
+        if (!isOpening && !revision && visibleCharacterRef.current === selected.id) setDraft((current) => current || content);
       } else {
         setMessagesByCharacter((current) => ({
           ...current,
@@ -961,6 +1002,16 @@ export function RoleplayApp({
             <Sparkles className="h-3.5 w-3.5" />
             与{selected.name}的对话
           </div>
+          {(branchesByCharacter[selected.id]?.length ?? 0) > 1 && <div className="branch-picker">
+            <span>对话版本</span>
+            <Select value={activeBranches[selected.id] || 'original'} disabled={isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply || Boolean(messageRevision)}
+              onValueChange={(value) => { if (typeof value === 'string') void changeBranch(value === 'original' ? '' : value); }}>
+              <SelectTrigger aria-label="切换对话版本" className="min-h-11"><SelectValue /></SelectTrigger>
+              <SelectContent>{branchesByCharacter[selected.id].map((branch, index) => <SelectItem key={branch.id} value={branch.id || 'original'}>
+                {branch.action === 'original' ? '原始版本' : `${branch.action === 'edit' ? '编辑' : '重生成'}版本 ${index}`}
+              </SelectItem>)}</SelectContent>
+            </Select>
+          </div>}
           {messages.length === 0 && !isReplying && (
             <div className="mx-auto flex max-w-sm flex-col items-center gap-4 px-4 py-10 text-center">
               <p className="text-base leading-7 text-white/70">{selected.description}</p>
@@ -1021,6 +1072,15 @@ export function RoleplayApp({
                   {message.time}
                   {message.delivery === 'unconfirmed' && ' · 未确认保存'}
                 </p>
+                {(!message.delivery || message.delivery === 'complete') && <div className={`message-actions ${message.role === 'user' ? 'justify-end' : ''}`}>
+                  <button type="button" disabled={isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply}
+                    aria-label={message.role === 'user' ? '编辑这条消息' : '重新生成这条回复'}
+                    onClick={() => setMessageRevision({ mode: message.role === 'user' ? 'edit' : 'regenerate', targetMessageId: message.id,
+                      content: message.role === 'user' ? messageEditDrafts.current[message.id] ?? message.content : '', characterId: selected.id,
+                      conversationId: conversationIds[selected.id], conversationVersion: conversationVersions[selected.id] })}>
+                    {message.role === 'user' ? '编辑' : '重新生成'}
+                  </button>
+                </div>}
               </div>
             </article>
           ))}
@@ -1101,6 +1161,25 @@ export function RoleplayApp({
           </form>
         </div>
 
+        <Dialog open={Boolean(messageRevision)} onOpenChange={(open) => { if (!open) setMessageRevision(null); }}>
+          <DialogContent className="max-h-[85dvh] overflow-y-auto border-white/10 bg-[#151a27] text-white sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>{messageRevision?.mode === 'edit' ? '编辑消息并重新生成' : '重新生成这条回复？'}</DialogTitle>
+              <DialogDescription>新回复会形成独立版本，原来的回复和后续聊天会保留，可从“对话版本”切回。生成成功后才切换，失败保留旧版本。</DialogDescription>
+            </DialogHeader>
+            {messageRevision?.mode === 'edit' && <label htmlFor="message-revision-content" className="grid gap-2 text-sm">消息内容
+              <Textarea id="message-revision-content" aria-label="编辑消息内容" className="min-h-36 text-base" maxLength={4000} value={messageRevision.content}
+                onChange={(event) => setMessageRevision(current => current ? { ...current, content: event.target.value } : null)} />
+            </label>}
+            <p className="text-sm text-white/65">本次生成消耗 {messageCost.toLocaleString('zh-CN')} 额度；失败按现有规则退款。切换已有版本免费。</p>
+            {creditBalance !== null && creditBalance < messageCost && <p role="alert" className="text-sm text-red-300">额度不足，请充值后再生成。原对话不受影响。</p>}
+            <div className="flex justify-end gap-3">
+              <Button variant="outline" onClick={() => setMessageRevision(null)}>取消</Button>
+              <Button disabled={!messageRevision || (messageRevision.mode === 'edit' && !messageRevision.content.trim()) || isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply || (creditBalance !== null && creditBalance < messageCost)}
+                onClick={() => { if (messageRevision) void submitMessage(undefined, false, messageRevision); }}>确认生成</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
         <AlertDialog
           onOpenChange={(open) => {
             if (!isResetting) setResetOpen(open);

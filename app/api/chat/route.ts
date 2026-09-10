@@ -17,13 +17,15 @@ import { resolveViewer } from '@/lib/telegram-auth';
 import { createLiveChatStream } from '@/lib/live-chat-stream';
 import { waitUntil } from 'cloudflare:workers';
 import { isConversationVersion } from '@/lib/conversation-state';
+import { prepareBranchChange, type BranchChange } from '@/lib/message-branches';
 
 type ChatRequest = {
   characterId?: string;
   conversationId?: string;
   content?: string;
   messageId?: string;
-  mode?: 'start' | 'chat';
+  mode?: 'start' | 'chat' | 'edit' | 'regenerate';
+  targetMessageId?: string;
   conversationVersion?: number;
   utcOffsetMinutes?: number;
 };
@@ -37,7 +39,9 @@ export async function POST(request: Request) {
   }
 
   const characterId = typeof body.characterId === 'string' ? body.characterId.trim() : '';
-  const isOpening = body.mode === 'start';
+  let isOpening = body.mode === 'start';
+  const isRevision = body.mode === 'edit' || body.mode === 'regenerate';
+  const targetMessageId = typeof body.targetMessageId === 'string' ? body.targetMessageId : '';
   const content = typeof body.content === 'string' ? body.content : '';
   const requestedMessageId = typeof body.messageId === 'string' ? body.messageId.trim() : '';
   const requestedConversationId = body.conversationId ?? null;
@@ -51,12 +55,13 @@ export async function POST(request: Request) {
   if (!characterId || characterId.length > 120) {
     return Response.json({ error: '角色不存在' }, { status: 404 });
   }
-  if (!isOpening && (!content.trim() || content.length > 4000)) {
+  if (!isOpening && body.mode !== 'regenerate' && (!content.trim() || content.length > 4000)) {
     return Response.json(
       { error: '消息长度需要在 1～4000 字之间' },
       { status: 400 },
     );
   }
+  if (isRevision && (!targetMessageId || targetMessageId.length > 120)) return Response.json({ error: '请选择要修改或重生成的消息' }, { status: 400 });
   if (
     !requestedMessageId ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
@@ -90,7 +95,8 @@ export async function POST(request: Request) {
   }
   if (!character)
     return Response.json({ error: '角色不存在或暂未发布' }, { status: 404 });
-  const modelInput = isOpening ? character.systemPrompt : content;
+  let modelInput = isOpening ? character.systemPrompt : content;
+  let branchChange: BranchChange | undefined;
   let conversationId: string;
   let isNewConversation: boolean;
 
@@ -105,7 +111,16 @@ export async function POST(request: Request) {
     if (snapshot.conversationVersion !== body.conversationVersion) {
       return Response.json({ code: 'CONVERSATION_EXPIRED', error: '会话已有更新，请重新载入后再发送' }, { status: 409 });
     }
-    if (isOpening && snapshot.messages.length > 0) {
+    if (isRevision) {
+      if (!snapshot.conversation) return Response.json({ error: '会话不存在，请刷新后再试' }, { status: 409 });
+      const prepared = await prepareBranchChange(db, snapshot.conversation.id, viewer.id, targetMessageId, body.mode as 'edit' | 'regenerate');
+      if (!prepared) return Response.json({ error: '这条消息不在当前版本中，或无法修改，请刷新后再试' }, { status: 409 });
+      branchChange = prepared.change;
+      isOpening = prepared.isOpening;
+      if (isOpening) character = { ...character, systemPrompt: prepared.sourceContent };
+      modelInput = body.mode === 'regenerate' ? prepared.sourceContent : content;
+    }
+    if (!isRevision && isOpening && snapshot.messages.length > 0) {
       return Response.json({ code: 'CONVERSATION_STARTED', error: '对话已经开始，请重新载入后继续' }, { status: 409 });
     }
     if (!isOpening && snapshot.messages.length === 0) {
@@ -130,6 +145,7 @@ export async function POST(request: Request) {
       characterId: character.id,
       characterName: character.name,
       customCharacterVersion: character.customVersion,
+      branchChange,
       messageId: userMessageId,
       content: modelInput,
       messageKind: isOpening ? 'character_card' : 'chat',
@@ -190,7 +206,7 @@ export async function POST(request: Request) {
     generate: async (onEvent, signal, onProgress) => {
       // The charge claims the single in-flight turn. Re-read after that claim so
       // an earlier reply finishing during validation cannot leave stale history.
-      const history = await listMessages(db, conversationId);
+      const history = await listMessages(db, conversationId, branchChange ? userMessageId : undefined);
       return generateCharacterReply(character, history, modelInput, { onEvent, signal, isOpening, onProgress, utcOffsetMinutes });
     },
     save: (reply) => saveAssistantMessage({

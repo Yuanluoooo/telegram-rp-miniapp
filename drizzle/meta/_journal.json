@@ -64,6 +64,13 @@
       "when": 1789049250769,
       "tag": "0008_private_custom_characters",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1789051704839,
+      "tag": "0009_message_branches",
+      "breakpoints": true
     }
   ]
 }

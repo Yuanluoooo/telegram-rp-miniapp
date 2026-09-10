@@ -1,5 +1,6 @@
 import type { Viewer } from '@/lib/telegram-auth';
 import { ensureConversationState } from '@/lib/conversation-state';
+import { visibleMessageSql, type BranchChange } from './message-branches';
 
 export const WELCOME_CREDIT = 4_000;
 export const MESSAGE_CREDIT_COST = 1_000;
@@ -153,6 +154,7 @@ export async function chargeAndSaveUserMessage({
   messageKind = 'chat',
   conversationVersion,
   customCharacterVersion,
+  branchChange,
 }: {
   db: D1Database;
   viewer: Viewer;
@@ -165,6 +167,7 @@ export async function chargeAndSaveUserMessage({
   messageKind?: 'chat' | 'character_card';
   conversationVersion: number;
   customCharacterVersion?: number;
+  branchChange?: BranchChange;
 }): Promise<ChargeMessageResult> {
   const chargeReference = `message_charge:${viewer.id}:${messageId}`;
   const existingCharge = await db
@@ -227,6 +230,14 @@ export async function chargeAndSaveUserMessage({
          AND (substr(?7, 1, 7) != 'custom:' OR EXISTS (
            SELECT 1 FROM custom_characters WHERE id = ?7 AND user_id = ?4 AND version = ?10
          ))
+         AND (?11 IS NULL OR EXISTS (
+           SELECT 1 FROM messages source JOIN messages target ON target.conversation_id = source.conversation_id
+             JOIN conversations c ON c.id = source.conversation_id
+           WHERE c.id = ?6 AND c.active_branch_id = ?11 AND source.id = ?12 AND target.id = ?13
+             AND source.status = 'complete' AND source.role = 'user' AND source.admin_version = ?14
+             AND target.status = 'complete' AND target.admin_version = ?15
+             AND ${visibleMessageSql('source', '?11')} AND ${visibleMessageSql('target', '?11')}
+         ))
          AND EXISTS (
            SELECT 1 FROM conversation_states
            WHERE user_id = ?4 AND character_id = ?7 AND revision = ?9
@@ -236,7 +247,7 @@ export async function chargeAndSaveUserMessage({
            WHERE c.user_id = ?4 AND c.character_id = ?7
              AND m.role = 'user' AND m.status = 'processing'
          )
-         AND (?8 != 'character_card' OR NOT EXISTS (
+         AND (?11 IS NOT NULL OR ?8 != 'character_card' OR NOT EXISTS (
            SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
            WHERE c.user_id = ?4 AND c.character_id = ?7
              AND m.status IN ('processing', 'complete')
@@ -253,6 +264,11 @@ export async function chargeAndSaveUserMessage({
       messageKind,
       conversationVersion,
       customCharacterVersion ?? null,
+      branchChange?.parentBranchId ?? null,
+      branchChange?.sourceMessageId ?? null,
+      branchChange?.targetMessageId ?? null,
+      branchChange?.sourceVersion ?? null,
+      branchChange?.targetVersion ?? null,
     );
   const ledgerStatement = db
     .prepare(
@@ -306,8 +322,8 @@ export async function chargeAndSaveUserMessage({
   const messageStatement = db
     .prepare(
       `INSERT INTO messages
-         (id, conversation_id, role, content, status, created_at, kind)
-       SELECT ?1, ?2, 'user', ?3, 'processing', ?4, ?9
+         (id, conversation_id, role, content, status, created_at, kind, branch_id)
+       SELECT ?1, ?2, 'user', ?3, 'processing', ?4, ?9, COALESCE(?10, (SELECT active_branch_id FROM conversations WHERE id = ?2))
        WHERE EXISTS (
          SELECT 1 FROM usage_ledger
          WHERE reference_id = ?5 AND user_id = ?6 AND id = ?8
@@ -328,7 +344,21 @@ export async function chargeAndSaveUserMessage({
       characterId,
       ledgerId,
       messageKind,
+      branchChange ? messageId : null,
     );
+
+  const branchStatements = branchChange ? [
+    db.prepare(`INSERT INTO chat_branches (id, conversation_id, parent_branch_id, target_message_id, action, created_at)
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM usage_ledger WHERE id = ?7 AND reference_id = ?8)`)
+      .bind(messageId, conversationId, branchChange.parentBranchId, branchChange.targetMessageId, branchChange.action, now, ledgerId, chargeReference),
+    db.prepare(`INSERT INTO branch_messages (branch_id, message_id)
+      SELECT ?1, m.id FROM messages m JOIN messages source ON source.id = ?3
+      WHERE m.conversation_id = ?2 AND m.status = 'complete'
+        AND ${visibleMessageSql('m', '?4')}
+        AND (m.created_at < source.created_at OR (m.created_at = source.created_at AND m.rowid < source.rowid))
+        AND EXISTS (SELECT 1 FROM usage_ledger WHERE id = ?5 AND reference_id = ?6)`)
+      .bind(messageId, conversationId, branchChange.sourceMessageId, branchChange.parentBranchId, ledgerId, chargeReference),
+  ] : [];
 
   const [chargeResult, ledgerResult, conversationResult, messageResult, versionResult] =
     await db.batch([
@@ -341,6 +371,7 @@ export async function chargeAndSaveUserMessage({
          WHERE user_id = ?2 AND character_id = ?3 AND revision = ?4
            AND EXISTS (SELECT 1 FROM usage_ledger WHERE id = ?5 AND reference_id = ?6)`,
       ).bind(messageId, viewer.id, characterId, conversationVersion, ledgerId, chargeReference),
+      ...branchStatements,
     ]);
   const account = await readCreditAccount(db, viewer.id);
   if (!account) throw new Error('Credit account disappeared during charge');

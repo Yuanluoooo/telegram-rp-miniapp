@@ -532,6 +532,12 @@ button {
 .custom-role-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
 .custom-role-actions button { min-height: 44px; font-size: 14px; }
 
+.message-actions { display: flex; margin-top: 2px; }
+.message-actions button { min-height: 36px; padding: 4px 8px; border-radius: 8px; color: rgb(255 255 255 / 65%); font-size: 14px; }
+.message-actions button:hover { color: #ffc5ad; background: rgb(255 255 255 / 5%); }
+.message-actions button:disabled { opacity: .35; cursor: not-allowed; }
+.branch-picker { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; margin: 4px 0 20px; font-size: 14px; color: rgb(255 255 255 / 70%); }
+
 .inbox-header, .inbox-row-heading {
   display: flex;
   align-items: center;
