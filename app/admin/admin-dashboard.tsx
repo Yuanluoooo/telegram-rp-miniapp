@@ -104,6 +104,7 @@ const FIELD_LABELS: Record<string, string> = {
   telegram_user_id: 'Telegram ID',
   admin_telegram_user_id: '管理员 ID',
   display_name: '名称',
+  email: '注册邮箱',
   username: '用户名',
   locale: '语言',
   status: '状态',
@@ -301,6 +302,13 @@ function displayValue(field: string, value: unknown) {
 
 function CellValue({ field, value }: { field: string; value: unknown }) {
   const text = displayValue(field, value);
+  if (field === 'email') {
+    return (
+      <span className="block min-w-40 max-w-80 select-text break-all whitespace-normal text-white/76" dir="ltr" title={text}>
+        {text}
+      </span>
+    );
+  }
   if (field === 'status') {
     return (
       <span className="inline-flex rounded-full border border-white/10 bg-white/5 px-2 py-1 text-xs text-white/76">
@@ -785,6 +793,9 @@ export function AdminDashboard() {
                 修改{SECTIONS.find((item) => item.key === section)?.label}
               </DialogTitle>
               <DialogDescription>
+                {section === 'users' && typeof editing?.email === 'string' && (
+                  <span className="mb-1 block select-text break-all">注册邮箱：{editing.email}</span>
+                )}
                 只显示允许修改的字段；保存后会自动记录管理员和修改时间。
               </DialogDescription>
             </DialogHeader>

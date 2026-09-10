@@ -14,6 +14,7 @@ const TABLES = {
       'id',
       'telegram_user_id',
       'display_name',
+      'email',
       'username',
       'locale',
       'status',
@@ -21,9 +22,12 @@ const TABLES = {
       'created_at',
       'updated_at',
     ],
-    query: `SELECT id, telegram_user_id, display_name, username, locale, status,
-                   credit_balance, created_at, updated_at, admin_version
-            FROM users ORDER BY created_at DESC`,
+    query: `SELECT u.id, u.telegram_user_id, u.display_name, e.email,
+                   u.username, u.locale, u.status, u.credit_balance,
+                   u.created_at, u.updated_at, u.admin_version
+            FROM users u
+            LEFT JOIN email_identities e ON e.user_id = u.id
+            ORDER BY u.created_at DESC`,
     count: 'SELECT COUNT(*) AS total FROM users',
   },
   characters: {
