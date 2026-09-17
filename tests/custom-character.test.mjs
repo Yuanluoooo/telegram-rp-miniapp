@@ -75,7 +75,10 @@ test('custom card persists exact input per owner, never enters the public catalo
   assert.equal((await loadCharacter(f.db, a.id, 'email:alice')).systemPrompt, rawCard);
   assert.equal(await loadCharacter(f.db, a.id, 'tg:22'), undefined);
   assert.equal(await loadCharacter(f.db, a.id), undefined);
-  assert.deepEqual((await loadPublishedCharacters(f.db)).map(row => row.id), ['guide']);
+  const publicIds = (await loadPublishedCharacters(f.db)).map(row => row.id);
+  assert.ok(publicIds.includes('guide'));
+  assert.equal(publicIds.includes(a.id) || publicIds.includes(b.id), false);
+  assert.ok(publicIds.every(id => !id.startsWith('custom:')));
   assert.equal(f.balance(), 4000); assert.equal(f.balance('tg:22'), 4000);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM usage_ledger').get().n, 0);
 });

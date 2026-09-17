@@ -37,7 +37,10 @@ function harness({ authState = 'email', characters: suppliedCharacters, pollingM
   compileFunction(source, ['require', 'module', 'exports'])(specifier => {
     if (specifier === 'react') return react;
     if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx };
+    if (specifier === './chat-appearance-settings') return { ChatAppearanceSettings: 'ChatAppearanceSettings',
+      useChatAppearance: () => ({ backgroundUrl: null, overlayOpacity: .56, mode: 'default' }) };
     if (specifier === '@/lib/chat-events') return loadTs(path.join(root, 'lib/chat-events.ts'));
+    if (specifier === '@/lib/chat-model-options') return loadTs(path.join(root, 'lib/chat-model-options.ts'));
     if (specifier === '@/lib/conversation-recovery') {
       const recovery = loadTs(path.join(root, 'lib/conversation-recovery.ts'));
       return { ...recovery, startConversationPolling: (refresh, interval) => recovery.startConversationPolling(refresh, pollingMs ?? interval) };
@@ -64,6 +67,12 @@ const snapshot = (overrides = {}) => ({ conversation: { id: 'c1' }, conversation
 async function enter(h) {
   const card = h.nodes(h.render()).find(n => n.props?.onClick && n.props?.className === 'featured-card');
   assert.ok(card, 'character card exists'); card.props.onClick(); await tick();
+  const profile = h.nodes(h.render()).find(n => n.type === 'CharacterIntroduction');
+  assert.ok(profile, 'card first opens the introduction'); profile.props.onStart(); await tick();
+}
+function returnToDiscover(h) {
+  h.nodes(h.render()).find(n => n.props?.['aria-label'] === '返回角色简介').props.onClick();
+  h.nodes(h.render()).find(n => n.type === 'CharacterIntroduction').props.onBack();
 }
 function input(h) { return h.nodes(h.render()).find(n => n.props?.['aria-label'] === '输入聊天内容'); }
 
@@ -81,6 +90,46 @@ function textContent(tree) {
   if (Array.isArray(tree)) return tree.map(textContent).join('');
   return textContent(tree.props?.children);
 }
+
+test('all public cards open an introduction without conversation reads, model calls or login redirects', async t => {
+  const previousWindow = globalThis.window, locations = [], calls = [];
+  globalThis.window = { location: { assign: url => locations.push(url) } };
+  t.after(() => { globalThis.window = previousWindow; });
+  t.mock.method(globalThis, 'fetch', async url => { calls.push(url); return Response.json(snapshot()); });
+  const base = harness().character;
+  const characters = [base, { ...base, id: 'second', name: 'Second', introduction: { age: 25, identity: 'Photographer', scene: 'At the studio' } }];
+  for (const authState of ['guest', 'email']) {
+    const h = harness({ authState, characters });
+    for (const character of characters) {
+      h.nodes(h.render()).find(n => n.props?.['aria-label'] === `查看${character.name}的角色简介`).props.onClick();
+      await tick();
+      const profile = h.nodes(h.render()).find(n => n.type === 'CharacterIntroduction');
+      assert.equal(profile.props.character.id, character.id);
+      assert.equal(profile.props.hasConversation, false);
+      assert.equal(profile.props.authenticated, authState === 'email');
+      assert.equal(input(h), undefined);
+      assert.equal(calls.length, 0); assert.equal(locations.length, 0);
+      profile.props.onBack();
+    }
+  }
+});
+
+test('profile CTA gates guests and loads only the selected conversation for members; appearance opens without requests', async t => {
+  const previousWindow = globalThis.window, locations = [], calls = [];
+  globalThis.window = { location: { assign: url => locations.push(url) } };
+  t.after(() => { globalThis.window = previousWindow; });
+  t.mock.method(globalThis, 'fetch', async url => { calls.push(url); return Response.json(snapshot()); });
+  const guest = harness({ authState: 'guest' }); await enter(guest);
+  assert.deepEqual(locations, ['/login']); assert.equal(calls.length, 0);
+  const h = harness(); await enter(h);
+  assert.deepEqual(calls, ['/api/conversations/latest?characterId=guide']);
+  h.nodes(h.render()).find(n => n.props?.['aria-label'] === '聊天外观设置').props.onClick();
+  const settings = h.nodes(h.render()).find(n => n.type === 'ChatAppearanceSettings');
+  assert.equal(settings.props.open, true); settings.props.onOpenChange(false);
+  h.nodes(h.render()).find(n => n.props?.['aria-label'] === '返回角色简介').props.onClick();
+  assert.equal(h.nodes(h.render()).find(n => n.type === 'CharacterIntroduction').props.hasConversation, true);
+  assert.equal(calls.length, 1);
+});
 
 test('custom entry replaces Recent, opens a blank editor, and saved private role works from discover and inbox', async (t) => {
   const previousWindow = globalThis.window;
@@ -100,9 +149,11 @@ test('custom entry replaces Recent, opens a blank editor, and saved private role
   const editor = h.nodes(h.render()).find(n => n.type === 'CustomCharacterEditor');
   assert.equal(editor.props.status, 'ready'); assert.equal(editor.props.character, null);
   editor.props.onSaved(card); await tick();
+  assert.equal(calls.some(url => url.startsWith('/api/conversations/latest')), false);
+  h.nodes(h.render()).find(n => n.type === 'CharacterIntroduction').props.onStart(); await tick();
   assert.ok(calls.includes('/api/conversations/latest?characterId=custom%3Asynthetic'));
   assert.ok(input(h)); assert.ok(textContent(h.render()).includes(card.name));
-  h.nodes(h.render()).find(n => n.props?.['aria-label'] === '返回角色大厅').props.onClick();
+  returnToDiscover(h);
   assert.ok(textContent(h.render()).includes('你的专属角色 · 仅自己可见'));
   openInbox(h); await refreshInbox(h);
   const inboxRole = h.nodes(h.render()).find(n => n.props?.['aria-label'] === `继续与${card.name}的对话`);
@@ -131,6 +182,75 @@ const streamReply = (request, text='Edited answer') => new Response(
   'data: '+JSON.stringify({type:'delta',text})+'\n\n'+
   'data: '+JSON.stringify({type:'done'})+'\n\n', {headers:{'Content-Type':'text/event-stream'}});
 
+function modelRadio(h, value, scope = 'composer') {
+  return h.nodes(h.render()).find(n => n.type === 'input' && n.props.name === `chat-model-${scope}` && n.props.value === value);
+}
+
+test('model picker uses public labels, defaults to model one, and applies changes to each new request', async t => {
+  const previousWindow = globalThis.window; globalThis.window = {}; t.after(() => { globalThis.window = previousWindow; });
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === '/api/chat') { const body = JSON.parse(init.body); posts.push(body); return streamReply(body, 'Museum answer'); }
+    return Response.json(snapshot({ conversationVersion: 4 }));
+  });
+  const h = harness(); await enter(h);
+  assert.equal(modelRadio(h, 'model-1').props.checked, true);
+  assert.equal(modelRadio(h, 'model-2').props.checked, false);
+  assert.ok(textContent(h.render()).includes('模型二（旧模型）'));
+  assert.doesNotMatch(textContent(h.render()), /deepseek|v4|flash|pro\b/i);
+  for (const option of ['model-1', 'model-2', 'model-1']) {
+    modelRadio(h, option).props.onChange();
+    input(h).props.onChange({ target: { value: 'Tell me about the museum.' } });
+    h.nodes(h.render()).find(n => n.type === 'form').props.onSubmit({ preventDefault() {} });
+    await tick(); await tick();
+    assert.equal(posts.at(-1).modelOption, option);
+    assert.equal(posts.at(-1).mode, 'chat');
+    assert.equal(modelRadio(h, option).props.checked, true);
+  }
+  assert.equal(posts.length, 3);
+});
+
+test('opening generation uses the selected model and in-flight controls cannot change the request', async t => {
+  const previousWindow = globalThis.window; globalThis.window = {}; t.after(() => { globalThis.window = previousWindow; });
+  let current = snapshot({ messages: [] }), finish;
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === '/api/chat') { posts.push(JSON.parse(init.body)); return new Promise(resolve => { finish = resolve; }); }
+    return Response.json(current);
+  });
+  const h = harness(); await enter(h);
+  modelRadio(h, 'model-2').props.onChange();
+  const staleModelOne = modelRadio(h, 'model-1');
+  h.nodes(h.render()).find(n => n.props?.children === '开始对话').props.onClick();
+  staleModelOne.props.onChange();
+  assert.equal(posts.length, 1); assert.equal(posts[0].mode, 'start'); assert.equal(posts[0].content, '');
+  assert.equal(posts[0].modelOption, 'model-2');
+  assert.equal(modelRadio(h, 'model-1').props.disabled, true);
+  assert.equal(modelRadio(h, 'model-2').props.disabled, true);
+  assert.equal(modelRadio(h, 'model-2').props.checked, true);
+  current = snapshot({ conversationVersion: 4 }); finish(streamReply(posts[0])); await tick(); await tick();
+  assert.equal(modelRadio(h, 'model-2').props.disabled, false);
+  assert.equal(modelRadio(h, 'model-2').props.checked, true);
+});
+
+test('model choice is retained per character within the page and locked for pending conversations', async t => {
+  const previousWindow = globalThis.window; globalThis.window = {}; t.after(() => { globalThis.window = previousWindow; });
+  t.mock.method(globalThis, 'fetch', async () => Response.json(snapshot()));
+  const base = harness().character, second = { ...base, id: 'curator', name: 'Curator' };
+  const h = harness({ characters: [base, second] }); await enter(h);
+  modelRadio(h, 'model-2').props.onChange(); returnToDiscover(h);
+  h.nodes(h.render()).find(n => n.props?.['aria-label'] === '查看Curator的角色简介').props.onClick();
+  h.nodes(h.render()).find(n => n.type === 'CharacterIntroduction').props.onStart(); await tick();
+  assert.equal(modelRadio(h, 'model-1').props.checked, true); returnToDiscover(h); await enter(h);
+  assert.equal(modelRadio(h, 'model-2').props.checked, true);
+  t.mock.method(globalThis, 'fetch', async () => Response.json(snapshot({ pending: true })));
+  const pending = harness(); await enter(pending);
+  assert.equal(modelRadio(pending, 'model-1').props.disabled, true);
+  assert.equal(modelRadio(pending, 'model-2').props.disabled, true);
+  modelRadio(pending, 'model-2').props.onChange();
+  assert.equal(modelRadio(pending, 'model-1').props.checked, true);
+});
+
 test('edit confirmation sends one revision request, trims optimistic old continuation and allows free version switching', async t => {
   const previousWindow=globalThis.window; globalThis.window={}; t.after(()=>{globalThis.window=previousWindow;});
   let current=branchHistory(), finish; const posts=[],switches=[];
@@ -145,10 +265,13 @@ test('edit confirmation sends one revision request, trims optimistic old continu
   const field=h.nodes(h.render()).find(n=>n.props?.['aria-label']==='编辑消息内容');
   assert.equal(field.props.value,'Original question'); field.props.onChange({target:{value:'Edited question'}});
   assert.ok(textContent(h.render()).includes('切换已有版本免费'));
+  modelRadio(h, 'model-2', 'revision').props.onChange();
+  assert.equal(modelRadio(h, 'model-2', 'composer').props.checked, true);
   const confirm=h.nodes(h.render()).find(n=>n.props?.children==='确认生成');
   confirm.props.onClick(); confirm.props.onClick();
   assert.equal(posts.length,1); assert.equal(posts[0].mode,'edit'); assert.equal(posts[0].targetMessageId,'u1');
   assert.equal(posts[0].conversationVersion,3); assert.equal(posts[0].content,'Edited question');
+  assert.equal(posts[0].modelOption, 'model-2');
   assert.equal(textContent(h.render()).includes('Later answer'),false);
   current={...branchHistory(),conversation:{id:'c1',activeBranchId:posts[0].messageId},conversationVersion:4,
     branches:[...branchHistory().branches,{id:posts[0].messageId,action:'edit',createdAt:2}],
@@ -172,8 +295,10 @@ test('opening regeneration sends a target without adding a fake user prompt, and
   const h=harness(); await enter(h);
   h.nodes(h.render()).find(n=>n.props?.['aria-label']==='重新生成这条回复').props.onClick();
   assert.equal(h.nodes(h.render()).some(n=>n.props?.['aria-label']==='编辑消息内容'),false);
+  modelRadio(h, 'model-2', 'revision').props.onChange();
   h.nodes(h.render()).find(n=>n.props?.children==='确认生成').props.onClick(); await tick(); await tick();
   assert.equal(posts.length,1); assert.equal(posts[0].mode,'regenerate'); assert.equal(posts[0].targetMessageId,'a0'); assert.equal(posts[0].content,'');
+  assert.equal(posts[0].modelOption, 'model-2');
   assert.ok(textContent(h.render()).includes('New opening')); assert.equal(textContent(h.render()).includes('Later answer'),false);
   current={...branchHistory(),pending:true}; const pending=harness(); await enter(pending);
   for (const action of pending.nodes(pending.render()).filter(n=>['编辑这条消息','重新生成这条回复'].includes(n.props?.['aria-label']))) assert.equal(action.props.disabled,true);
@@ -371,7 +496,7 @@ test('returning to a streaming role preserves its bubble, and an unconfirmed EOF
     send({ type: 'meta', conversationId: 'c1', conversationVersion: 2, messageId: 'a2', balance: 5000, messageCost: 1000 });
     send({ type: 'delta', text: 'First part' }); await tick();
     assert.equal(input(h).props.disabled, true, 'do not overwrite the in-flight draft with new input');
-    h.nodes(h.render()).find(n => n.props?.['aria-label'] === '返回角色大厅').props.onClick();
+    returnToDiscover(h);
     await enter(h);
     assert.equal(latestReads, 1, 're-entering an active stream does not overwrite it with stored history');
     assert.ok(h.nodes(h.render()).some(n => n.props?.children === 'First part'));

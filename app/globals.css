@@ -619,6 +619,8 @@ button {
 }
 
 .chat-shell {
+  position: relative;
+  isolation: isolate;
   display: grid;
   height: 100dvh;
   min-height: 0;
@@ -627,6 +629,12 @@ button {
     radial-gradient(circle at 55% 15%, rgb(116 79 120 / 15%), transparent 31%),
     linear-gradient(180deg, #0d101a, #080a11);
 }
+
+.chat-wallpaper { position: absolute; inset: 0; z-index: -1; background-size: cover; background-position: center 28%; pointer-events: none; }
+.chat-wallpaper > div { position: absolute; inset: 0; }
+.chat-shell-personalized .bubble-character { background: rgba(21, 22, 32, .82); color: #f4efec; border-color: #ffffff24; }
+.chat-shell-personalized .message-time { color: #fff9; text-shadow: 0 1px 3px #000; }
+.chat-shell-personalized .scene-chip { background: #151620b3; color: #e8d5c8; }
 
 .chat-header {
   z-index: 3;
@@ -749,6 +757,63 @@ button {
   border-top: 1px solid rgb(255 255 255 / 6%);
   background: rgb(9 11 18 / 88%);
   backdrop-filter: blur(22px);
+}
+
+.chat-model-selector {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+
+.chat-model-caption {
+  margin: 0 4px;
+  color: rgb(255 255 255 / 55%);
+  font-size: 11px;
+}
+
+.chat-model-option {
+  position: relative;
+  cursor: pointer;
+}
+
+.chat-model-option input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.chat-model-option span {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 12px;
+  background: rgb(255 255 255 / 4%);
+  color: rgb(255 255 255 / 65%);
+  font-size: 12px;
+}
+
+.chat-model-option input:checked + span {
+  border-color: rgb(240 161 126 / 60%);
+  background: rgb(240 161 126 / 12%);
+  color: #f9c4aa;
+}
+
+.chat-model-option input:focus-visible + span {
+  outline: 2px solid #f9c4aa;
+  outline-offset: 2px;
+}
+
+.chat-model-option input:disabled + span {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .memory-line {

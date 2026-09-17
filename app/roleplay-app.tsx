@@ -16,6 +16,7 @@ import {
   Database,
   Heart,
   MessageCircle,
+  Palette,
   Plus,
   RotateCcw,
   Search,
@@ -50,12 +51,15 @@ import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { ConversationBranch } from '@/lib/message-branches';
 import { CustomCharacterEditor } from './custom-character-editor';
+import { CharacterIntroduction } from './character-introduction';
+import { ChatAppearanceSettings, useChatAppearance } from './chat-appearance-settings';
 import { publicCustomCharacter, type CustomCharacterData } from '@/lib/custom-character-profile';
 import { fetchCustomCharacter } from '@/lib/custom-character-client';
 import type { PublicCharacterProfile } from '@/lib/characters';
 import type { RecentConversation as ConversationPreview } from '@/lib/chat-store';
 import { currentTheatreLabel, conversationTimeLabel } from '@/lib/conversation-display';
 import { readChatEvents } from '@/lib/chat-events';
+import { CHAT_MODEL_OPTIONS, DEFAULT_CHAT_MODEL_OPTION, type ChatModelOption } from '@/lib/chat-model-options';
 import { getTelegramHeaders, prepareTelegram } from '@/lib/telegram-client';
 import { fetchChatResponse, fetchConversationJson, readChatError, settleChatInterruption, startConversationPolling } from '@/lib/conversation-recovery';
 
@@ -67,7 +71,7 @@ type ChatMessage = {
   delivery?: 'streaming' | 'complete' | 'unconfirmed';
 };
 
-type AppView = 'discover' | 'messages' | 'profile' | 'chat';
+type AppView = 'discover' | 'messages' | 'profile' | 'character' | 'chat';
 type MessageRevision = { mode: 'edit' | 'regenerate'; targetMessageId: string; content: string;
   characterId: string; conversationId: string; conversationVersion: number };
 
@@ -118,6 +122,11 @@ const characterArtwork: Record<
     src: '/characters/jiang-xia.webp',
     objectPosition: '50% 25%',
   },
+  'shen-zhiyi': { src: '/characters/shen-zhiyi.webp', objectPosition: '50% 25%' },
+  'cheng-xingyao': { src: '/characters/cheng-xingyao.webp', objectPosition: '50% 25%' },
+  'wen-tang': { src: '/characters/wen-tang.webp', objectPosition: '50% 25%' },
+  'li-man': { src: '/characters/li-man.webp', objectPosition: '50% 25%' },
+  'song-yuning': { src: '/characters/song-yuning.webp', objectPosition: '50% 25%' },
 };
 
 const initialMessages = (_character: PublicCharacterProfile): ChatMessage[] => [];
@@ -151,6 +160,8 @@ export function RoleplayApp({
   const [conversationVersions, setConversationVersions] = useState<Record<string, number>>({});
   const [conversationReady, setConversationReady] = useState<Record<string, boolean>>({});
   const [pendingByCharacter, setPendingByCharacter] = useState<Record<string, boolean>>({});
+  const [modelOptionsByCharacter, setModelOptionsByCharacter] = useState<Record<string, ChatModelOption>>({});
+  const selectedModelOption = modelOptionsByCharacter[selected.id] ?? DEFAULT_CHAT_MODEL_OPTION;
   const [draft, setDraft] = useState('');
   const [isReplying, setIsReplying] = useState(false);
   const [isLoadingConversation, setIsLoadingConversation] = useState(false);
@@ -161,7 +172,11 @@ export function RoleplayApp({
   const [authError, setAuthError] = useState('');
   const [loggingOut, setLoggingOut] = useState(false);
   const viewerIdRef = useRef<string | null>(null);
+  const [appearanceUserId, setAppearanceUserId] = useState<string | null>(null);
   const authenticated = authState === 'email' || authState === 'telegram';
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const appearance = useChatAppearance({ characterId: selected.id,
+    userId: authenticated ? appearanceUserId : null, characterImage: characterArtwork[selected.id]?.src });
   const getAccountHeaders = useCallback(() => ({
     ...getTelegramHeaders(),
     ...(viewerIdRef.current ? { 'X-Muyu-User-Id': viewerIdRef.current } : {}),
@@ -193,7 +208,7 @@ export function RoleplayApp({
   const conversationFetchRef = useRef(0);
   const conversationListRequestRef = useRef(0);
   const conversationListInFlightRef = useRef<number | null>(null);
-  const [chatReturnView, setChatReturnView] = useState<'discover' | 'messages'>('discover');
+  const [chatReturnView, setChatReturnView] = useState<'discover' | 'messages' | 'character'>('discover');
   const actionRef = useRef<{ kind: 'send' | 'reset' | 'branch'; characterId: string } | null>(null);
   const visibleCharacterRef = useRef(firstCharacter.id);
   const recoveryDraftRef = useRef<Record<string, { id: string; content: string }>>({});
@@ -361,6 +376,7 @@ export function RoleplayApp({
           return;
         }
         viewerIdRef.current = data.viewer.id;
+        setAppearanceUserId(data.viewer.id);
         setAuthState(data.viewer.authMethod);
         setViewerLabel(data.viewer.displayName.slice(0, 1));
         void loadQuota();
@@ -446,6 +462,7 @@ export function RoleplayApp({
     };
     const backButton = telegramWindow.Telegram?.WebApp?.BackButton;
     const handleBack = () => {
+      if (appearanceOpen) { setAppearanceOpen(false); return; }
       if (messageRevision) { setMessageRevision(null); return; }
       if (customOpen) { setCustomOpen(false); return; }
       if (resetOpen) {
@@ -458,14 +475,14 @@ export function RoleplayApp({
       }
       setView(view === 'chat' ? chatReturnView : 'discover');
     };
-    if (view === 'chat' || rechargeOpen || resetOpen || customOpen) {
+    if (view === 'chat' || view === 'character' || rechargeOpen || resetOpen || customOpen) {
       backButton?.show();
       backButton?.onClick(handleBack);
     } else {
       backButton?.hide();
     }
     return () => backButton?.offClick(handleBack);
-  }, [rechargeOpen, resetOpen, customOpen, messageRevision, view, chatReturnView]);
+  }, [rechargeOpen, resetOpen, customOpen, messageRevision, appearanceOpen, view, chatReturnView]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -574,6 +591,19 @@ export function RoleplayApp({
     }
   }, [getAccountHeaders]);
 
+  const openCharacterProfile = useCallback((character: PublicCharacterProfile) => {
+    if (actionRef.current?.kind === 'reset' || actionRef.current?.kind === 'branch') return;
+    // Browsing a public profile must never fetch/create a conversation or call the model.
+    conversationRequestRef.current += 1;
+    visibleCharacterRef.current = character.id;
+    setIsLoadingConversation(false);
+    setMessageRevision(null);
+    setAppearanceOpen(false);
+    setSelected(character);
+    setView('character');
+    window.scrollTo?.({ top: 0, behavior: 'instant' });
+  }, []);
+
   const openChat = useCallback(async (character: PublicCharacterProfile) => {
     if (!authenticated) {
       if (authState === 'guest') window.location.assign('/login');
@@ -588,7 +618,7 @@ export function RoleplayApp({
     setChatError('');
     setChatNotice('');
     setSelected(character);
-    setChatReturnView(view === 'messages' ? 'messages' : 'discover');
+    setChatReturnView(view === 'messages' ? 'messages' : view === 'character' ? 'character' : 'discover');
     setView('chat');
     // Returning to an active stream must not replace its partial reply with DB history.
     await loadConversation(character);
@@ -765,6 +795,27 @@ export function RoleplayApp({
     finally { actionRef.current = null; await loadConversation(selected); }
   }
 
+  function renderModelSelector(scope: 'composer' | 'revision') {
+    const disabled = isReplying || isResetting || isLoadingConversation || !readyToSend || hasPendingReply;
+    return (
+      <fieldset className="chat-model-selector" disabled={disabled} data-scope={scope}>
+        <legend className="sr-only">回复模型</legend>
+        <span className="chat-model-caption" aria-hidden="true">回复模型</span>
+        {CHAT_MODEL_OPTIONS.map(option => (
+          <label className="chat-model-option" key={option.id}>
+            <input type="radio" name={`chat-model-${scope}`} value={option.id}
+              checked={selectedModelOption === option.id} disabled={disabled}
+              onChange={() => {
+                if (disabled || actionRef.current) return;
+                setModelOptionsByCharacter(current => ({ ...current, [selected.id]: option.id }));
+              }} />
+            <span>{option.label}</span>
+          </label>
+        ))}
+      </fieldset>
+    );
+  }
+
   async function submitMessage(event?: SyntheticEvent<HTMLFormElement>, isOpening = false, revision?: MessageRevision) {
     event?.preventDefault();
     const targetIndex = revision ? messages.findIndex(message => message.id === revision.targetMessageId) : -1;
@@ -787,6 +838,7 @@ export function RoleplayApp({
       return;
     }
 
+    const requestModelOption = selectedModelOption;
     actionRef.current = { kind: 'send', characterId: selected.id };
     if (revision?.mode === 'edit') messageEditDrafts.current[revision.targetMessageId] = content;
     setMessageRevision(null);
@@ -830,6 +882,7 @@ export function RoleplayApp({
           conversationVersion: conversationVersions[selected.id],
           utcOffsetMinutes: -new Date().getTimezoneOffset(),
           content,
+          modelOption: requestModelOption,
           mode: revision?.mode ?? (isOpening ? 'start' : 'chat'),
           ...(revision ? { targetMessageId: revision.targetMessageId } : {}),
           messageId: userMessage.id,
@@ -947,12 +1000,23 @@ export function RoleplayApp({
     }
   }
 
+  if (view === 'character') {
+    return <CharacterIntroduction character={selected} artwork={characterArtwork[selected.id]}
+      onBack={() => setView('discover')} onStart={() => void openChat(selected)}
+      hasConversation={Boolean(conversationIds[selected.id] || conversationPreviews.some(item => item.characterId === selected.id))}
+      authenticated={authenticated} checkingAccount={authState === 'loading'} messageCost={messageCost} />;
+  }
+
   if (view === 'chat') {
     return (
-      <main className="app-shell chat-shell">
+      <main className={`app-shell chat-shell${appearance.backgroundUrl ? ' chat-shell-personalized' : ''}`}>
+        {appearance.backgroundUrl && <div className="chat-wallpaper" aria-hidden="true"
+          style={{ backgroundImage: `url("${appearance.backgroundUrl}")` }}>
+          <div style={{ backgroundColor: `rgba(10, 11, 18, ${appearance.overlayOpacity})` }} />
+        </div>}
         <header className="chat-header">
           <Button
-            aria-label={chatReturnView === 'discover' ? '返回角色大厅' : '返回消息列表'}
+            aria-label={chatReturnView === 'character' ? '返回角色简介' : chatReturnView === 'discover' ? '返回角色大厅' : '返回消息列表'}
             className="rounded-full text-white/80 hover:bg-white/10"
             onClick={() => setView(chatReturnView)}
             size="icon-lg"
@@ -976,6 +1040,10 @@ export function RoleplayApp({
               正在等你
             </p>
           </div>
+          <Button aria-label="聊天外观设置" title="聊天背景" variant="ghost" size="icon-lg"
+            className="rounded-full text-white/70 hover:bg-white/10" onClick={() => setAppearanceOpen(true)}>
+            <Palette />
+          </Button>
           <Button
             aria-label={`重置与${selected.name}的对话`}
             className="rounded-full text-white/70 hover:bg-white/10"
@@ -1105,6 +1173,7 @@ export function RoleplayApp({
         </section>
 
         <div className="composer-wrap">
+          {renderModelSelector('composer')}
           <div className="memory-line">
             <Zap className="h-3 w-3" />{' '}
             {creditBalance === null
@@ -1167,6 +1236,7 @@ export function RoleplayApp({
               <DialogTitle>{messageRevision?.mode === 'edit' ? '编辑消息并重新生成' : '重新生成这条回复？'}</DialogTitle>
               <DialogDescription>新回复会形成独立版本，原来的回复和后续聊天会保留，可从“对话版本”切回。生成成功后才切换，失败保留旧版本。</DialogDescription>
             </DialogHeader>
+            {renderModelSelector('revision')}
             {messageRevision?.mode === 'edit' && <label htmlFor="message-revision-content" className="grid gap-2 text-sm">消息内容
               <Textarea id="message-revision-content" aria-label="编辑消息内容" className="min-h-36 text-base" maxLength={4000} value={messageRevision.content}
                 onChange={(event) => setMessageRevision(current => current ? { ...current, content: event.target.value } : null)} />
@@ -1211,6 +1281,8 @@ export function RoleplayApp({
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+        <ChatAppearanceSettings open={appearanceOpen} onOpenChange={setAppearanceOpen}
+          appearance={appearance} characterName={selected.name} />
       </main>
     );
   }
@@ -1361,7 +1433,7 @@ export function RoleplayApp({
             <div><h2>{customCharacter?.name ?? '空白角色卡'}</h2><p>{customCharacter ? '你的专属角色 · 仅自己可见' : '从名字到故事，都由你来定义'}</p></div>
           </div>
           <div className="custom-role-actions">
-            {customCharacter && <Button onClick={() => void openChat(publicCustomCharacter(customCharacter))}>进入对话</Button>}
+            {customCharacter && <Button onClick={() => openCharacterProfile(publicCustomCharacter(customCharacter))}>查看角色</Button>}
             <Button variant={customCharacter ? 'outline' : 'default'} onClick={openCustomEditor}>{customCharacter ? '编辑角色设定' : '自定义角色'}</Button>
           </div>
           {customStatus === 'error' && <p role="alert" className="mt-3 text-sm text-red-300">{customError}</p>}
@@ -1386,7 +1458,8 @@ export function RoleplayApp({
 
         <button
           className="featured-card"
-          onClick={() => openChat(characters[0])}
+          aria-label={`查看${characters[0].name}的角色简介`}
+          onClick={() => openCharacterProfile(characters[0])}
         >
           <div className="featured-art">
             <CharacterArtwork character={characters[0]} featured />
@@ -1408,7 +1481,7 @@ export function RoleplayApp({
                 人聊过
               </span>
               <span className="start-pill">
-                开始故事 <span>→</span>
+                查看角色 <span>→</span>
               </span>
             </div>
           </div>
@@ -1432,9 +1505,9 @@ export function RoleplayApp({
           {characters.slice(1).map((character) => (
             <article className="character-card" key={character.id}>
               <button
-                aria-label={`打开${character.name}的故事`}
+                aria-label={`查看${character.name}的角色简介`}
                 className="character-main"
-                onClick={() => openChat(character)}
+                onClick={() => openCharacterProfile(character)}
               >
                 <div
                   className={`character-art bg-gradient-to-br ${character.accent}`}
@@ -1495,7 +1568,7 @@ export function RoleplayApp({
         onSaved={(character) => {
           customRequestRef.current++;
           setCustomCharacter(character); setCustomStatus('ready'); setCustomOpen(false);
-          void openChat(publicCustomCharacter(character));
+          openCharacterProfile(publicCustomCharacter(character));
         }} />}
 
       <Dialog onOpenChange={setRechargeOpen} open={rechargeOpen}>

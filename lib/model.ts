@@ -1,18 +1,25 @@
 import type { CharacterProfile } from '@/lib/characters';
 import type { StoredMessage } from '@/lib/chat-store';
+import type { ChatModelOption } from '@/lib/chat-model-options';
 import { buildChatboxMessages } from '@/lib/chatbox-request';
 import { getRuntimeConfig } from '@/lib/database';
 import { GLOBAL_SYSTEM_PROMPT } from '@/lib/system-prompt';
 import type { ReplyEvent } from '@/lib/live-chat-stream';
 import { consumeDeepSeekStream, deepSeekHeaders, serializeDeepSeekMessages } from '@/lib/deepseek-stream';
 
+const CHAT_MODEL_NAMES: Record<ChatModelOption, string> = {
+  'model-1': 'deepseek-flash',
+  'model-2': 'deepseek-v4-pro',
+};
+
 export async function generateCharacterReply(
   character: CharacterProfile,
   history: StoredMessage[],
   userMessage: string,
-  options: { onEvent?: (event: ReplyEvent) => void; onProgress?: () => void; signal?: AbortSignal; isOpening?: boolean; utcOffsetMinutes?: number } = {},
+  options: { onEvent?: (event: ReplyEvent) => void; onProgress?: () => void; signal?: AbortSignal; isOpening?: boolean; utcOffsetMinutes?: number; modelOption?: ChatModelOption } = {},
 ) {
   const config = getRuntimeConfig();
+  const modelName = options.modelOption === undefined ? config.modelName : CHAT_MODEL_NAMES[options.modelOption];
 
   if (!config.modelApiKey) throw new Error('Model API key is not configured');
 
@@ -22,7 +29,7 @@ export async function generateCharacterReply(
     headers: deepSeekHeaders(config.modelApiKey),
     signal: options.signal,
     body: JSON.stringify({
-      model: config.modelName,
+      model: modelName,
       messages: serializeDeepSeekMessages(buildChatboxMessages({
         systemPrompt: GLOBAL_SYSTEM_PROMPT,
         characterCard: character.systemPrompt,
@@ -30,9 +37,9 @@ export async function generateCharacterReply(
         greeting: character.greeting,
         history,
         userMessage,
-        model: config.modelName,
+        model: modelName,
         utcOffsetMinutes: options.utcOffsetMinutes,
-      }), config.modelName),
+      }), modelName),
       stream: true,
       stream_options: { include_usage: true },
     }),
@@ -73,6 +80,6 @@ export async function generateCharacterReply(
   return {
     content,
     reasoning,
-    model: config.modelName,
+    model: modelName,
   };
 }

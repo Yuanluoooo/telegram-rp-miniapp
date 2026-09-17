@@ -18,6 +18,7 @@ import { createLiveChatStream } from '@/lib/live-chat-stream';
 import { waitUntil } from 'cloudflare:workers';
 import { isConversationVersion } from '@/lib/conversation-state';
 import { prepareBranchChange, type BranchChange } from '@/lib/message-branches';
+import { DEFAULT_CHAT_MODEL_OPTION, isChatModelOption } from '@/lib/chat-model-options';
 
 type ChatRequest = {
   characterId?: string;
@@ -28,6 +29,7 @@ type ChatRequest = {
   targetMessageId?: string;
   conversationVersion?: number;
   utcOffsetMinutes?: number;
+  modelOption?: unknown;
 };
 
 export async function POST(request: Request) {
@@ -36,6 +38,14 @@ export async function POST(request: Request) {
     body = (await request.json()) as ChatRequest;
   } catch {
     return Response.json({ error: '请求格式不正确' }, { status: 400 });
+  }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return Response.json({ error: '请求格式不正确' }, { status: 400 });
+  }
+  const modelOption = body.modelOption === undefined ? DEFAULT_CHAT_MODEL_OPTION : body.modelOption;
+  if (!isChatModelOption(modelOption)) {
+    return Response.json({ error: '模型选项不正确' }, { status: 400 });
   }
 
   const characterId = typeof body.characterId === 'string' ? body.characterId.trim() : '';
@@ -207,7 +217,7 @@ export async function POST(request: Request) {
       // The charge claims the single in-flight turn. Re-read after that claim so
       // an earlier reply finishing during validation cannot leave stale history.
       const history = await listMessages(db, conversationId, branchChange ? userMessageId : undefined);
-      return generateCharacterReply(character, history, modelInput, { onEvent, signal, isOpening, onProgress, utcOffsetMinutes });
+      return generateCharacterReply(character, history, modelInput, { onEvent, signal, isOpening, onProgress, utcOffsetMinutes, modelOption });
     },
     save: (reply) => saveAssistantMessage({
       db,
